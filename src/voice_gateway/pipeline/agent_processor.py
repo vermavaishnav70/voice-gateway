@@ -27,7 +27,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.utils.text.base_text_aggregator import TextType
 
 from voice_gateway.bridge.base import AgentSession
-from voice_gateway.config import BridgeConfig
+from voice_gateway.config import AgentPolicyConfig, BridgeConfig
 from voice_gateway.contract.events import (
     ErrorEvent,
     PlaybackFinished,
@@ -39,6 +39,7 @@ from voice_gateway.contract.events import (
     TranscriptPartial,
     UserInterrupted,
 )
+from voice_gateway.pipeline.guardrails import SessionPolicyGuard
 from voice_gateway.pipeline.heard_text import HeardTextTap
 from voice_gateway.session.models import TranscriptEntry
 from voice_gateway.session.store import SessionStore
@@ -66,6 +67,7 @@ class AgentBridgeProcessor(FrameProcessor):
         store: SessionStore,
         heard_tap: HeardTextTap,
         bridge_config: BridgeConfig,
+        policy: AgentPolicyConfig | None = None,
         tracer: TurnTracer | None = None,
         emit_captions: bool = True,
         on_session_end: Callable[[str], Awaitable[None]] | None = None,
@@ -76,6 +78,7 @@ class AgentBridgeProcessor(FrameProcessor):
         self._store = store
         self._heard_tap = heard_tap
         self._cfg = bridge_config
+        self._guard = SessionPolicyGuard(policy or AgentPolicyConfig())
         self._tracer = tracer
         self._emit_captions = emit_captions
         self._on_session_end = on_session_end
@@ -241,23 +244,31 @@ class AgentBridgeProcessor(FrameProcessor):
             await self.push_frame(LLMFullResponseStartFrame())
 
         if event.text:
-            self._assistant_turn_chunks.append(event.text)
-            # Emit complete sentences as AggregatedTextFrame so Pipecat's TTS
-            # synthesizes immediately without waiting for next-chunk lookahead.
-            if event.text.rstrip().endswith((".", "!", "?", "\n")):
-                await self.push_frame(
-                    AggregatedTextFrame(text=event.text, text_type=TextType.SENTENCE)
+            filtered = self._guard.filter_agent_chunk(event.turn_id, event.text)
+            if filtered.truncated:
+                logger.warning(
+                    f"Truncated oversized reply for agent={self._session.agent_id} "
+                    f"turn={event.turn_id} (cap={self._guard.policy.max_reply_chars_per_turn})"
                 )
-            else:
-                await self.push_frame(LLMTextFrame(text=event.text))
-            await self._push_caption(
-                {
-                    "type": "caption.assistant",
-                    "turn_id": event.turn_id,
-                    "text": event.text,
-                    "final": event.final,
-                }
-            )
+            spoken_text = filtered.text
+            if spoken_text:
+                self._assistant_turn_chunks.append(spoken_text)
+                # Emit complete sentences as AggregatedTextFrame so Pipecat's TTS
+                # synthesizes immediately without waiting for next-chunk lookahead.
+                if spoken_text.rstrip().endswith((".", "!", "?", "\n")):
+                    await self.push_frame(
+                        AggregatedTextFrame(text=spoken_text, text_type=TextType.SENTENCE)
+                    )
+                else:
+                    await self.push_frame(LLMTextFrame(text=spoken_text))
+                await self._push_caption(
+                    {
+                        "type": "caption.assistant",
+                        "turn_id": event.turn_id,
+                        "text": spoken_text,
+                        "final": event.final,
+                    }
+                )
 
         if event.checkpoint is not None:
             await self._store.set_checkpoint(self._session.session_id, event.checkpoint)
@@ -268,6 +279,16 @@ class AgentBridgeProcessor(FrameProcessor):
             if self._turn_started_speaking:
                 await self.push_frame(LLMFullResponseEndFrame())
                 self._turn_started_speaking = False
+            if self._guard.finalize_agent_turn(event.turn_id):
+                logger.warning(
+                    f"Loop breaker tripped for agent={self._session.agent_id} "
+                    f"session={self._session.session_id}; ending session"
+                )
+                await self._speak_system_message(self._guard.policy.duplicate_reply_fallback_text)
+                await self._store.end(self._session.session_id, "agent_loop_detected")
+                if self._on_session_end is not None:
+                    await self._on_session_end("agent_loop_detected")
+                await self.push_frame(EndFrame())
 
     async def _handle_stop_speaking(self, event: StopSpeaking) -> None:
         if event.turn_id != self._active_turn_id:
@@ -300,6 +321,12 @@ class AgentBridgeProcessor(FrameProcessor):
             )
 
     async def _handle_agent_session_ended(self, event: SessionEnded) -> None:
+        if not self._guard.can_agent_end_session():
+            logger.warning(
+                f"Blocked session.ended from agent={self._session.agent_id} "
+                "(allow_agent_end_session=False)"
+            )
+            return
         self._cancel_watchdog()
         await self._store.end(self._session.session_id, event.reason)
         if self._on_session_end is not None:
@@ -327,6 +354,27 @@ class AgentBridgeProcessor(FrameProcessor):
     async def _start_turn(self, text: str) -> None:
         if not text:
             return
+        verdict = self._guard.check_user_input(text)
+        if verdict.action == "drop":
+            logger.debug(f"Policy dropped user turn ({verdict.reason}): {text!r}")
+            return
+        if verdict.action == "warn_and_skip":
+            logger.info(
+                f"Policy skipped turn ({verdict.reason}) for session={self._session.session_id}"
+            )
+            if verdict.speak_text:
+                await self._speak_system_message(verdict.speak_text)
+            return
+        if verdict.action == "end_session":
+            logger.info(f"Policy ending session={self._session.session_id} reason={verdict.reason}")
+            if verdict.speak_text:
+                await self._speak_system_message(verdict.speak_text)
+            await self._store.end(self._session.session_id, verdict.reason)
+            if self._on_session_end is not None:
+                await self._on_session_end(verdict.reason)
+            await self.push_frame(EndFrame())
+            return
+
         turn_id = f"turn-{uuid.uuid4().hex[:10]}"
         self._active_turn_id = turn_id
         self._turn_started_speaking = False

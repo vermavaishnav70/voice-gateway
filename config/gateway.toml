@@ -82,3 +82,31 @@ log_dir = "logs"
 turns_file = "turns.jsonl"
 # User opted to store transcripts in turn logs (raw audio is still NEVER stored)
 log_transcripts = true
+
+[agent_policy]
+# Layer 1 gateway guardrails applied to all agents unless overridden under [agent_policies.<id>]
+max_turns = 50
+max_session_duration_s = 1800.0
+allow_agent_end_session = true
+min_user_chars = 2
+profanity_action = "warn_and_skip"
+max_profanity_warnings = 2
+enable_user_exit_phrases = true
+strip_markdown = true
+max_reply_chars_per_turn = 1200
+max_consecutive_duplicate_replies = 2
+
+[agent_policies.echo]
+# Echo is a pure Gate 1 audio diagnostic; pass text through without profanity/exit filtering
+profanity_action = "pass"
+enable_user_exit_phrases = false
+max_consecutive_duplicate_replies = 0
+
+[agent_policies.interview]
+max_turns = 30
+profanity_action = "warn_and_skip"
+max_profanity_warnings = 2
+enable_user_exit_phrases = true
+strip_markdown = true
+max_reply_chars_per_turn = 900
+max_consecutive_duplicate_replies = 2

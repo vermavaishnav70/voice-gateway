@@ -118,6 +118,53 @@ class TracingConfig(BaseModel):
     log_transcripts: bool = True
 
 
+class AgentPolicyConfig(BaseModel):
+    """Layer 1 gateway-level guardrails & capability policy (configurable per agent_id)."""
+
+    max_turns: int = 50
+    max_session_duration_s: float = 1800.0
+    allow_agent_end_session: bool = True
+
+    # Pre-agent input hygiene & safety
+    min_user_chars: int = 2
+    profanity_action: Literal["pass", "warn_and_skip", "end_session"] = "warn_and_skip"
+    max_profanity_warnings: int = 2
+    extra_profanity_words: list[str] = Field(default_factory=list)
+    profanity_warning_text: str = (
+        "Please keep the conversation respectful. I did not record that turn."
+    )
+    profanity_end_text: str = "I am ending this session due to repeated inappropriate language."
+
+    # Spoken user exit commands (never forwarded to or scored by the agent)
+    enable_user_exit_phrases: bool = True
+    user_exit_phrases: list[str] = Field(
+        default_factory=lambda: [
+            "end the session",
+            "end this session",
+            "end the interview",
+            "end this interview",
+            "close the session",
+            "close the interview",
+            "stop the session",
+            "stop the interview",
+            "interview should be closed",
+            "terminate session",
+        ]
+    )
+    user_exit_goodbye_text: str = "Understood. Ending the session now. Goodbye."
+    session_limit_goodbye_text: str = (
+        "We have reached the maximum session limit. Ending the session now."
+    )
+
+    # Post-agent output guardrails (pre-TTS)
+    strip_markdown: bool = True
+    max_reply_chars_per_turn: int = 1200
+    max_consecutive_duplicate_replies: int = 2
+    duplicate_reply_fallback_text: str = (
+        "It looks like the assistant got stuck repeating itself. Ending the session now."
+    )
+
+
 class Secrets(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -179,6 +226,15 @@ class GatewayConfig(BaseModel):
     bridge: BridgeConfig = Field(default_factory=BridgeConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     tracing: TracingConfig = Field(default_factory=TracingConfig)
+    agent_policy: AgentPolicyConfig = Field(default_factory=AgentPolicyConfig)
+    agent_policies: dict[str, AgentPolicyConfig] = Field(default_factory=dict)
+
+    def policy_for(self, agent_id: str) -> AgentPolicyConfig:
+        """Return per-agent policy override merged over default `agent_policy`."""
+        override = self.agent_policies.get(agent_id)
+        if override is None:
+            return self.agent_policy
+        return override
 
 
 def load_config(config_path: str | Path | None = None) -> tuple[GatewayConfig, Secrets]:
@@ -212,5 +268,14 @@ def load_config(config_path: str | Path | None = None) -> tuple[GatewayConfig, S
     if env_port := os.environ.get("PORT"):
         raw.setdefault("server", {})["port"] = int(env_port)
         raw.setdefault("server", {})["host"] = os.environ.get("GATEWAY_HOST", "0.0.0.0")
+
+    # Merge each [agent_policies.<id>] over top-level [agent_policy] defaults
+    base_policy = raw.get("agent_policy") or {}
+    if isinstance(raw.get("agent_policies"), dict):
+        merged_policies: dict[str, dict] = {}
+        for aid, override in raw["agent_policies"].items():
+            if isinstance(override, dict):
+                merged_policies[aid] = {**base_policy, **override}
+        raw["agent_policies"] = merged_policies
 
     return GatewayConfig.model_validate(raw), Secrets()

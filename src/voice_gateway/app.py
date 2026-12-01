@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
+from pipecat.frames.frames import EndFrame
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.request_handler import (
@@ -345,6 +346,12 @@ def create_app(
             ),
         )
         agent_session = await session_manager.open_agent_channel(session_id)
+        task_ref: list[Any] = []
+
+        async def _on_policy_or_agent_end(_reason: str) -> None:
+            if task_ref:
+                await task_ref[0].queue_frame(EndFrame())
+
         bundle = build_voice_pipeline(
             transport=transport,
             agent_session=agent_session,
@@ -352,7 +359,9 @@ def create_app(
             config=config,
             secrets=secrets,
             health=health,
+            on_session_end=_on_policy_or_agent_end,
         )
+        task_ref.append(bundle.task)
 
         @transport.event_handler("on_client_disconnected")
         async def _on_disconnected(_transport, _client) -> None:

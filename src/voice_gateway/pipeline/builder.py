@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -97,6 +98,7 @@ def build_voice_pipeline(
     stt_override: FrameProcessor | None = None,
     tts_override: FrameProcessor | None = None,
     enable_vad: bool = True,
+    on_session_end: Callable[[str], Awaitable[None]] | None = None,
 ) -> VoicePipelineBundle:
     """Assemble the per-session Pipecat voice pipeline."""
     stt = stt_override or build_stt_processor(config.stt, secrets, health=health)
@@ -145,7 +147,9 @@ def build_voice_pipeline(
         store=store,
         heard_tap=heard_tap,
         bridge_config=config.bridge,
+        policy=config.policy_for(agent_session.agent_id),
         tracer=tracer,
+        on_session_end=on_session_end,
     )
 
     pipeline = Pipeline(
