@@ -241,9 +241,17 @@
         streamRef.current = micStream;
 
         // 3. Create WebRTC PeerConnection + data channel for live captions
-        const pc = new RTCPeerConnection({
-          iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-        });
+        let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+        try {
+          const iceRes = await fetch("/api/ice-servers");
+          if (iceRes.ok) {
+            const iceData = await iceRes.json();
+            if (Array.isArray(iceData.ice_servers) && iceData.ice_servers.length > 0) {
+              iceServers = iceData.ice_servers;
+            }
+          }
+        } catch (_) {}
+        const pc = new RTCPeerConnection({ iceServers });
         pcRef.current = pc;
 
         const dc = pc.createDataChannel("chat");

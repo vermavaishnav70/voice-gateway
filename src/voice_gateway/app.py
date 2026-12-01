@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pipecat.transports.base_transport import TransportParams
-from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.request_handler import (
     IceCandidate,
     SmallWebRTCPatchRequest,
@@ -175,8 +175,10 @@ def create_app(
         config=config,
     )
     health = ProviderHealthRegistry()
-    webrtc_handler = SmallWebRTCRequestHandler()
-    loopback_handler = SmallWebRTCRequestHandler()
+    ice_dicts = secrets.ice_servers_json()
+    ice_servers = [IceServer(**entry) for entry in ice_dicts] or None
+    webrtc_handler = SmallWebRTCRequestHandler(ice_servers=ice_servers)
+    loopback_handler = SmallWebRTCRequestHandler(ice_servers=ice_servers)
 
     state = GatewayState(
         config=config,
@@ -261,6 +263,10 @@ def create_app(
     @app.get("/api/agents")
     async def list_agents() -> dict[str, Any]:
         return {"agents": bridge.list_agents()}
+
+    @app.get("/api/ice-servers")
+    async def get_ice_servers() -> dict[str, Any]:
+        return {"ice_servers": secrets.ice_servers_json()}
 
     # ── Sessions (Gate 1-5) ──────────────────────────────────────────
 

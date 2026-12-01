@@ -40,7 +40,17 @@
           stream = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           });
-          pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+          let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+          try {
+            const iceRes = await fetch("/api/ice-servers");
+            if (iceRes.ok) {
+              const iceData = await iceRes.json();
+              if (Array.isArray(iceData.ice_servers) && iceData.ice_servers.length > 0) {
+                iceServers = iceData.ice_servers;
+              }
+            }
+          } catch (_) {}
+          pc = new RTCPeerConnection({ iceServers });
           stream.getTracks().forEach((t) => pc.addTrack(t, stream));
           pc.ontrack = (ev) => {
             audioEl.srcObject = ev.streams[0] || new MediaStream([ev.track]);

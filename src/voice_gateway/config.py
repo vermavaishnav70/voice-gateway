@@ -133,6 +133,25 @@ class Secrets(BaseSettings):
         alias="GATEWAY_SESSION_SIGNING_SECRET",
     )
     agent_keys_raw: str = Field(default="", alias="GATEWAY_AGENT_KEYS")
+    stun_url: str = Field(default="stun:stun.l.google.com:19302", alias="GATEWAY_STUN_URL")
+    turn_urls_raw: str = Field(default="", alias="GATEWAY_TURN_URLS")
+    turn_username: str | None = Field(default=None, alias="GATEWAY_TURN_USERNAME")
+    turn_credential: SecretStr | None = Field(default=None, alias="GATEWAY_TURN_CREDENTIAL")
+
+    def ice_servers_json(self) -> list[dict]:
+        """Return WebRTC RTCIceServer dicts (STUN + optional TURN)."""
+        servers: list[dict] = []
+        if self.stun_url.strip():
+            servers.append({"urls": self.stun_url.strip()})
+        turn_urls = [u.strip() for u in self.turn_urls_raw.split(",") if u.strip()]
+        if turn_urls:
+            entry: dict = {"urls": turn_urls if len(turn_urls) > 1 else turn_urls[0]}
+            if self.turn_username:
+                entry["username"] = self.turn_username
+            if self.turn_credential:
+                entry["credential"] = self.turn_credential.get_secret_value()
+            servers.append(entry)
+        return servers
 
     def parsed_agent_keys(self) -> dict[str, str]:
         """Parse GATEWAY_AGENT_KEYS (`agent_id:key,agent_id2:key2`)."""
@@ -183,5 +202,12 @@ def load_config(config_path: str | Path | None = None) -> tuple[GatewayConfig, S
         raw.setdefault("turn_taking", {})["interruption_strategy"] = strategy
     if bridge_mode := os.environ.get("GATEWAY_BRIDGE_MODE"):
         raw.setdefault("bridge", {})["mode"] = bridge_mode
+    if cors_raw := os.environ.get("GATEWAY_CORS_ORIGINS"):
+        raw.setdefault("server", {})["cors_origins"] = [
+            o.strip() for o in cors_raw.split(",") if o.strip()
+        ]
+    if env_port := os.environ.get("PORT"):
+        raw.setdefault("server", {})["port"] = int(env_port)
+        raw.setdefault("server", {})["host"] = os.environ.get("GATEWAY_HOST", "0.0.0.0")
 
     return GatewayConfig.model_validate(raw), Secrets()
