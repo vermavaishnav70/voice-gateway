@@ -26,13 +26,15 @@ from voice_gateway.providers.factory import build_stt_processor, build_tts_proce
 from voice_gateway.providers.gemini import RotatingGeminiSTTService
 
 
-def test_default_toml_config_uses_gemini_models() -> None:
+def test_default_toml_config_uses_expected_models() -> None:
     cfg, _secrets = load_config(Path("config/gateway.toml"))
     assert cfg.stt.provider == "gemini"
     assert cfg.stt.model == "gemini-3.5-transcribe-live"
-    assert cfg.tts.provider == "gemini"
-    assert cfg.tts.model == "gemini-3.8-flash-lite-tts"
-    assert cfg.tts.voice == "Kore"
+    assert [f.provider for f in cfg.stt.fallbacks] == ["nvidia"]
+    assert cfg.tts.provider == "nvidia"
+    assert cfg.tts.model == "magpie-tts-multilingual"
+    assert cfg.tts.voice == "Magpie-Multilingual.EN-US.Aria"
+    assert [f.provider for f in cfg.tts.fallbacks] == ["gemini"]
     assert cfg.tracing.log_transcripts is True
 
 

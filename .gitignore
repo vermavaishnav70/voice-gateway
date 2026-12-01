@@ -26,6 +26,10 @@ logs/
 *.m4a
 evals/data/
 
+# Local personal docs / plans (keep out of public repo)
+PROJECT_SUMMARY_AND_RESUME.md
+Voice Layer Build Plan*
+
 # OS / IDE
 .DS_Store
 .vscode/

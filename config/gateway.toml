@@ -16,23 +16,23 @@ vocabulary = ["Pipecat", "LangGraph", "WebRTC", "Redis", "Kubernetes", "PostgreS
 # Rotate Gemini Live STT session proactively before the 10-minute cap, only during silence
 rotate_after_s = 540.0
 # Optional failover chain tried in order when primary fails permanently (Gate 5)
-# Example entries: { provider = "nvidia", model = "nemotron-asr-streaming" }
-fallbacks = []
+fallbacks = [
+    { provider = "nvidia", model = "nemotron-asr-streaming" },
+]
 
 [tts]
 # Primary provider: "gemini", "nvidia", or "fake"
-provider = "gemini"
-model = "gemini-3.8-flash-lite-tts"
-voice = "Kore"
+provider = "nvidia"
+model = "magpie-tts-multilingual"
+voice = "Magpie-Multilingual.EN-US.Aria"
 language = "en-US"
 # Optional sustained style direction sent via speech_metadata.style on Gemini 3.8 TTS
 style = "Clear, conversational, and concise."
 sample_rate = 24000
 # Optional failover chain tried in order when primary fails permanently (Gate 5)
-# Example entries:
-#   { provider = "gemini", model = "gemini-3.8-flash-tts", voice = "Kore" }
-#   { provider = "nvidia", model = "magpie-tts-multilingual", voice = "Magpie-Multilingual.EN-US.Aria" }
-fallbacks = []
+fallbacks = [
+    { provider = "gemini", model = "gemini-3.8-flash-lite-tts", voice = "Kore" },
+]
 
 [turn_taking]
 # Interruption strategy:
