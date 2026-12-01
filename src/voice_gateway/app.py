@@ -530,8 +530,16 @@ def create_app(
 
     # ── Lightweight React Browser Client ─────────────────────────────
 
-    resolved_web_dir = web_dir or (Path(__file__).resolve().parents[2] / "web")
-    if resolved_web_dir.exists():
+    candidates = (
+        [web_dir]
+        if web_dir is not None
+        else [
+            Path(__file__).resolve().parents[2] / "web",
+            Path.cwd() / "web",
+        ]
+    )
+    resolved_web_dir = next((p for p in candidates if p.exists()), None)
+    if resolved_web_dir is not None:
 
         @app.get("/")
         async def index_page() -> FileResponse:
