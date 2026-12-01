@@ -80,8 +80,11 @@ class TurnTakingConfig(BaseModel):
     )
     vad_confidence: float = 0.7
     vad_start_secs: float = 0.2
-    vad_stop_secs: float = 0.5
+    vad_stop_secs: float = 0.85
     use_smart_turn: bool = True
+    smart_turn_stop_secs: float = 3.5
+    enable_incomplete_utterance_guard: bool = True
+    incomplete_hold_secs: float = 1.8
 
 
 class BridgeConfig(BaseModel):

@@ -47,8 +47,13 @@ backchannel_words = [
 ]
 vad_confidence = 0.7
 vad_start_secs = 0.2
-vad_stop_secs = 0.5
+# Allow natural 0.4-0.7s breaths mid-sentence without flushing Gemini STT or SmartTurn
+vad_stop_secs = 0.85
 use_smart_turn = true
+smart_turn_stop_secs = 3.5
+# Hold turn open when user pauses on hesitation starters ("so", "um", "well") or trailing conjunctions
+enable_incomplete_utterance_guard = true
+incomplete_hold_secs = 1.8
 
 [bridge]
 # Default agent bridge mode: "inprocess", "websocket", or "hybrid"

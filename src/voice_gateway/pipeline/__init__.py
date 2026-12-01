@@ -13,15 +13,21 @@ from voice_gateway.pipeline.builder import (
     build_voice_pipeline,
 )
 from voice_gateway.pipeline.heard_text import HeardTextTap
+from voice_gateway.pipeline.turn_stop import (
+    IncompleteUtteranceStopStrategy,
+    is_incomplete_utterance,
+)
 
 __all__ = [
     "AgentBridgeProcessor",
     "BackchannelFilterProcessor",
     "HeardTextTap",
+    "IncompleteUtteranceStopStrategy",
     "VoicePipelineBundle",
     "build_loopback_pipeline",
     "build_user_turn_strategies",
     "build_voice_pipeline",
     "is_backchannel_text",
+    "is_incomplete_utterance",
     "normalize_tokens",
 ]

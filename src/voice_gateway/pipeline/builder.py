@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
@@ -34,6 +35,7 @@ from voice_gateway.config import GatewayConfig, Secrets, TurnTakingConfig
 from voice_gateway.pipeline.agent_processor import AgentBridgeProcessor
 from voice_gateway.pipeline.backchannel import BackchannelFilterProcessor
 from voice_gateway.pipeline.heard_text import HeardTextTap
+from voice_gateway.pipeline.turn_stop import IncompleteUtteranceStopStrategy
 from voice_gateway.providers.factory import build_stt_processor, build_tts_processor
 from voice_gateway.providers.failover import ProviderHealthRegistry
 from voice_gateway.session.store import SessionStore
@@ -59,10 +61,17 @@ def build_user_turn_strategies(cfg: TurnTakingConfig) -> UserTurnStrategies:
 
     if cfg.use_smart_turn:
         stop_strategies = [
-            TurnAnalyzerUserTurnStopStrategy(turn_analyzer=LocalSmartTurnAnalyzerV3())
+            TurnAnalyzerUserTurnStopStrategy(
+                turn_analyzer=LocalSmartTurnAnalyzerV3(
+                    params=SmartTurnParams(stop_secs=cfg.smart_turn_stop_secs)
+                )
+            )
         ]
     else:
         stop_strategies = [SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=cfg.vad_stop_secs)]
+
+    if cfg.enable_incomplete_utterance_guard:
+        stop_strategies.append(IncompleteUtteranceStopStrategy(hold_secs=cfg.incomplete_hold_secs))
 
     return UserTurnStrategies(start=start_strategies, stop=stop_strategies)
 
