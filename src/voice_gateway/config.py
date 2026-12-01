@@ -1,0 +1,187 @@
+"""Configuration loading for Voice Gateway.
+
+Secrets (API keys, Redis URL, agent keys) are loaded strictly from environment
+variables / `.env` and are never written to TOML config files or logs.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ServerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 7860
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://127.0.0.1:7860", "http://localhost:7860"]
+    )
+
+
+class STTProviderSpec(BaseModel):
+    provider: Literal["gemini", "nvidia", "fake"] = "gemini"
+    model: str = "gemini-3.5-transcribe-live"
+    languages: list[str] = Field(default_factory=list)
+    vocabulary: list[str] = Field(default_factory=list)
+    rotate_after_s: float = 540.0
+    nvidia_server: str = "grpc.nvcf.nvidia.com:443"
+    nvidia_function_id: str = "bb0837de-8c7b-481f-9ec8-ef5663e9c1fa"
+    nvidia_use_ssl: bool = True
+
+
+class STTConfig(STTProviderSpec):
+    fallbacks: list[STTProviderSpec] = Field(default_factory=list)
+
+
+class TTSProviderSpec(BaseModel):
+    provider: Literal["gemini", "nvidia", "fake"] = "gemini"
+    model: str = "gemini-3.8-flash-lite-tts"
+    voice: str = "Kore"
+    language: str = "en-US"
+    style: str | None = None
+    sample_rate: int = 24000
+    nvidia_server: str = "grpc.nvcf.nvidia.com:443"
+    nvidia_function_id: str = "877104f7-e885-42b9-8de8-f6e4c6303969"
+    nvidia_use_ssl: bool = True
+
+
+class TTSConfig(TTSProviderSpec):
+    fallbacks: list[TTSProviderSpec] = Field(default_factory=list)
+
+
+class TurnTakingConfig(BaseModel):
+    interruption_strategy: Literal["vad", "backchannel_filter"] = "backchannel_filter"
+    min_interruption_words: int = 2
+    backchannel_words: list[str] = Field(
+        default_factory=lambda: [
+            "mm-hmm",
+            "mmhmm",
+            "mhm",
+            "uh-huh",
+            "uhhuh",
+            "aha",
+            "yeah",
+            "yep",
+            "yes",
+            "ok",
+            "okay",
+            "right",
+            "sure",
+            "hmm",
+            "hm",
+            "uh",
+            "um",
+        ]
+    )
+    vad_confidence: float = 0.7
+    vad_start_secs: float = 0.2
+    vad_stop_secs: float = 0.5
+    use_smart_turn: bool = True
+
+
+class BridgeConfig(BaseModel):
+    mode: Literal["inprocess", "websocket", "hybrid"] = "hybrid"
+    heartbeat_interval_s: float = 10.0
+    heartbeat_timeout_s: float = 25.0
+    reconnect_wait_s: float = 10.0
+    slow_filler_s: float = 2.0
+    turn_timeout_s: float = 15.0
+    slow_filler_text: str = "Just a moment while I think about that."
+    disconnect_apology_text: str = (
+        "Sorry, I briefly lost connection to the assistant. Please hold on a second."
+    )
+    disconnect_goodbye_text: str = (
+        "I could not reconnect to the assistant, so I am ending this session now."
+    )
+    session_queue_maxsize: int = 64
+
+
+class LimitsConfig(BaseModel):
+    max_concurrent_sessions: int = 10
+    max_sessions_per_client: int = 3
+    session_token_ttl_s: int = 3600
+    transcript_ttl_s: int = 86400
+    require_session_token: bool = True
+
+
+class TracingConfig(BaseModel):
+    log_dir: str = "logs"
+    turns_file: str = "turns.jsonl"
+    log_transcripts: bool = True
+
+
+class Secrets(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    google_api_key: SecretStr | None = Field(default=None, alias="GOOGLE_API_KEY")
+    nvidia_api_key: SecretStr | None = Field(default=None, alias="NVIDIA_API_KEY")
+    redis_url: str | None = Field(default=None, alias="GATEWAY_REDIS_URL")
+    admin_api_key: SecretStr = Field(
+        default=SecretStr("dev-admin-key-change-me"), alias="GATEWAY_ADMIN_API_KEY"
+    )
+    session_signing_secret: SecretStr = Field(
+        default=SecretStr("dev-session-signing-secret-change-me"),
+        alias="GATEWAY_SESSION_SIGNING_SECRET",
+    )
+    agent_keys_raw: str = Field(default="", alias="GATEWAY_AGENT_KEYS")
+
+    def parsed_agent_keys(self) -> dict[str, str]:
+        """Parse GATEWAY_AGENT_KEYS (`agent_id:key,agent_id2:key2`)."""
+        result: dict[str, str] = {}
+        for item in self.agent_keys_raw.split(","):
+            item = item.strip()
+            if not item or ":" not in item:
+                continue
+            agent_id, key = item.split(":", 1)
+            agent_id = agent_id.strip()
+            key = key.strip()
+            if agent_id and key:
+                result[agent_id] = key
+        return result
+
+
+class GatewayConfig(BaseModel):
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    stt: STTConfig = Field(default_factory=STTConfig)
+    tts: TTSConfig = Field(default_factory=TTSConfig)
+    turn_taking: TurnTakingConfig = Field(default_factory=TurnTakingConfig)
+    bridge: BridgeConfig = Field(default_factory=BridgeConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    tracing: TracingConfig = Field(default_factory=TracingConfig)
+
+
+def load_config(config_path: str | Path | None = None) -> tuple[GatewayConfig, Secrets]:
+    """Load GatewayConfig from TOML (with env overrides) and Secrets from env/.env."""
+    resolved = config_path or os.environ.get("GATEWAY_CONFIG_PATH") or "config/gateway.toml"
+    path = Path(resolved)
+    raw: dict = {}
+    if path.exists():
+        with path.open("rb") as f:
+            raw = tomllib.load(f)
+
+    # Allow quick provider/model env overrides for local testing without editing TOML
+    if stt_prov := os.environ.get("GATEWAY_STT_PROVIDER"):
+        raw.setdefault("stt", {})["provider"] = stt_prov
+    if stt_model := os.environ.get("GATEWAY_STT_MODEL"):
+        raw.setdefault("stt", {})["model"] = stt_model
+    if tts_prov := os.environ.get("GATEWAY_TTS_PROVIDER"):
+        raw.setdefault("tts", {})["provider"] = tts_prov
+    if tts_model := os.environ.get("GATEWAY_TTS_MODEL"):
+        raw.setdefault("tts", {})["model"] = tts_model
+    if tts_voice := os.environ.get("GATEWAY_TTS_VOICE"):
+        raw.setdefault("tts", {})["voice"] = tts_voice
+    if strategy := os.environ.get("GATEWAY_INTERRUPTION_STRATEGY"):
+        raw.setdefault("turn_taking", {})["interruption_strategy"] = strategy
+    if bridge_mode := os.environ.get("GATEWAY_BRIDGE_MODE"):
+        raw.setdefault("bridge", {})["mode"] = bridge_mode
+
+    return GatewayConfig.model_validate(raw), Secrets()

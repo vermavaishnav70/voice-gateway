@@ -1,0 +1,79 @@
+# Voice Gateway configuration (no secrets here; secrets come from environment / .env)
+
+[server]
+host = "127.0.0.1"
+port = 7860
+cors_origins = ["http://127.0.0.1:7860", "http://localhost:7860"]
+
+[stt]
+# Primary provider: "gemini", "nvidia", or "fake"
+provider = "gemini"
+model = "gemini-3.5-transcribe-live"
+# Empty list = automatic language detection (BCP-47 codes e.g. ["en-US"] to hint)
+languages = []
+# Up to 1,000 domain terms / acronyms for custom vocabulary biasing
+vocabulary = ["Pipecat", "LangGraph", "WebRTC", "Redis", "Kubernetes", "PostgreSQL"]
+# Rotate Gemini Live STT session proactively before the 10-minute cap, only during silence
+rotate_after_s = 540.0
+# Optional failover chain tried in order when primary fails permanently (Gate 5)
+# Example entries: { provider = "nvidia", model = "nemotron-asr-streaming" }
+fallbacks = []
+
+[tts]
+# Primary provider: "gemini", "nvidia", or "fake"
+provider = "gemini"
+model = "gemini-3.8-flash-lite-tts"
+voice = "Kore"
+language = "en-US"
+# Optional sustained style direction sent via speech_metadata.style on Gemini 3.8 TTS
+style = "Clear, conversational, and concise."
+sample_rate = 24000
+# Optional failover chain tried in order when primary fails permanently (Gate 5)
+# Example entries:
+#   { provider = "gemini", model = "gemini-3.8-flash-tts", voice = "Kore" }
+#   { provider = "nvidia", model = "magpie-tts-multilingual", voice = "Magpie-Multilingual.EN-US.Aria" }
+fallbacks = []
+
+[turn_taking]
+# Interruption strategy:
+# - "vad": default Pipecat VAD+transcription start (fastest interruption, <300ms, may cut on "mm-hmm")
+# - "backchannel_filter": filters short backchannels ("mm-hmm", "uh-huh", "yeah", "okay")
+#   and requires min_interruption_words before cutting the bot off
+interruption_strategy = "backchannel_filter"
+min_interruption_words = 2
+backchannel_words = [
+    "mm-hmm", "mmhmm", "mhm", "uh-huh", "uhhuh", "aha", "yeah", "yep",
+    "yes", "ok", "okay", "right", "sure", "hmm", "hm", "uh", "um",
+]
+vad_confidence = 0.7
+vad_start_secs = 0.2
+vad_stop_secs = 0.5
+use_smart_turn = true
+
+[bridge]
+# Default agent bridge mode: "inprocess", "websocket", or "hybrid"
+# In "hybrid" mode, remote WebSocket agents take priority and fall back to registered in-process agents.
+mode = "hybrid"
+heartbeat_interval_s = 10.0
+heartbeat_timeout_s = 25.0
+reconnect_wait_s = 10.0
+slow_filler_s = 2.0
+turn_timeout_s = 15.0
+slow_filler_text = "Just a moment while I think about that."
+disconnect_apology_text = "Sorry, I briefly lost connection to the assistant. Please hold on a second."
+disconnect_goodbye_text = "I could not reconnect to the assistant, so I am ending this session now."
+session_queue_maxsize = 64
+
+[limits]
+max_concurrent_sessions = 10
+max_sessions_per_client = 3
+session_token_ttl_s = 3600
+# Transcript retention (text only; raw audio is never stored)
+transcript_ttl_s = 86400
+require_session_token = true
+
+[tracing]
+log_dir = "logs"
+turns_file = "turns.jsonl"
+# User opted to store transcripts in turn logs (raw audio is still NEVER stored)
+log_transcripts = true

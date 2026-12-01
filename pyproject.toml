@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "voice-gateway"
+version = "0.1.0"
+description = "Model- and agent-agnostic voice gateway built on Pipecat 1.17"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pipecat-ai[google,nvidia,webrtc,silero,redis,runner]==1.17.0",
+    "google-genai==3.6.1",
+    "fastapi==0.165.0",
+    "uvicorn==0.55.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.13.1",
+    "websockets==15.0.1",
+    "redis==8.2.0",
+    "httpx==0.28.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==8.3.5",
+    "pytest-asyncio==0.25.3",
+    "ruff==0.11.6",
+    "fakeredis==2.27.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voice_gateway"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "real: hits real external APIs (Gemini/NVIDIA); skipped unless explicitly selected with -m real",
+]
+addopts = "-m 'not real'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008", "B027"]
