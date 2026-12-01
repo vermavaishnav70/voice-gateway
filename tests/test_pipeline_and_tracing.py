@@ -363,3 +363,83 @@ async def test_mid_turn_disconnect_without_reconnect_apologizes_and_ends_session
     rec = await store.get("sess-drop")
     assert rec is not None and rec.status == "ended"
     assert rec.end_reason == "agent_disconnected"
+
+
+@pytest.mark.asyncio
+async def test_turn_tracer_ignores_upstream_context_and_duplicate_tts_text() -> None:
+    """Regression test: multi-turn agent_first_ms must not include idle time between turns."""
+    from pipecat.frames.frames import AggregatedTextFrame
+    from pipecat.observers.base_observer import FramePushed
+    from pipecat.utils.text.base_text_aggregator import TextType
+
+    clock = [0.0]
+    tracer = TurnTracer(
+        session_id="s-multi",
+        agent_id="echo",
+        output_path=None,
+        log_transcripts=True,
+        clock=lambda: clock[0],
+    )
+    fake_agent_src = type("AgentBridgeProcessor", (), {})()
+    fake_tts_src = type("FakeTTSService", (), {})()
+    ctx = LLMContext()
+
+    async def push(frame, direction=FrameDirection.DOWNSTREAM, src=fake_agent_src) -> None:
+        await tracer.on_push_frame(
+            FramePushed(
+                source=src,
+                destination=fake_tts_src,
+                frame=frame,
+                direction=direction,
+                timestamp=int(clock[0] * 1e9),
+            )
+        )
+
+    # Turn 1
+    ctx.add_message({"role": "user", "content": "Hello"})
+    clock[0] = 1.000
+    await push(VADUserStoppedSpeakingFrame())
+    clock[0] = 1.400
+    await push(TranscriptionFrame(text="Hello", user_id="u", timestamp=""))
+    await push(LLMContextFrame(context=ctx))
+    clock[0] = 1.402
+    await push(AggregatedTextFrame(text="You said: Hello.", text_type=TextType.SENTENCE))
+    # TTSService re-emits AggregatedTextFrame — must NOT duplicate assistant_text
+    await push(
+        AggregatedTextFrame(text="You said: Hello.", text_type=TextType.SENTENCE),
+        src=fake_tts_src,
+    )
+    clock[0] = 2.402
+    await push(TTSAudioRawFrame(audio=b"\x00\x00", sample_rate=24000, num_channels=1))
+    await push(BotStartedSpeakingFrame())
+    clock[0] = 3.000
+    await push(BotStoppedSpeakingFrame())
+
+    # Simulate LLMAssistantAggregator pushing LLMContextFrame UPSTREAM after Turn 1
+    ctx.add_message({"role": "assistant", "content": "You said: Hello."})
+    clock[0] = 3.010
+    await push(LLMContextFrame(context=ctx), direction=FrameDirection.UPSTREAM)
+
+    # 10 seconds of idle silence before Turn 2!
+    ctx.add_message({"role": "user", "content": "Second turn"})
+    clock[0] = 13.000
+    await push(VADUserStoppedSpeakingFrame())
+    clock[0] = 13.450
+    await push(TranscriptionFrame(text="Second turn", user_id="u", timestamp=""))
+    await push(LLMContextFrame(context=ctx))
+    clock[0] = 13.455
+    await push(AggregatedTextFrame(text="You said: Second turn.", text_type=TextType.SENTENCE))
+    clock[0] = 14.455
+    await push(TTSAudioRawFrame(audio=b"\x00\x00", sample_rate=24000, num_channels=1))
+    await push(BotStartedSpeakingFrame())
+    clock[0] = 15.000
+    await push(BotStoppedSpeakingFrame())
+
+    assert len(tracer.completed_turns) == 2
+    t1, t2 = tracer.completed_turns
+    assert t1.assistant_text == "You said: Hello."
+    assert t2.user_text == "Second turn"
+    assert t2.assistant_text == "You said: Second turn."
+    assert t2.endpointing_ms == pytest.approx(450.0, abs=1.0)
+    assert t2.agent_first_ms == pytest.approx(5.0, abs=1.0)
+    assert t2.tts_first_audio_ms == pytest.approx(1000.0, abs=1.0)

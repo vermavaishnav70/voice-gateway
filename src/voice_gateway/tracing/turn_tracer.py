@@ -25,6 +25,7 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.processors.frame_processor import FrameDirection
 
 from voice_gateway.providers.failover import ProviderHealthRegistry
 
@@ -88,6 +89,7 @@ class TurnTracer(BaseObserver):
         self.completed_turns: list[TurnTiming] = []
         self._seen_frames: set[int] = set()
         self._turn_seq = 0
+        self._last_user_msg_count = 0
         self._reset_current()
 
     def _reset_current(self) -> None:
@@ -191,17 +193,22 @@ class TurnTracer(BaseObserver):
                     else frame.text.strip()
                 )
         elif isinstance(frame, LLMContextFrame):
-            if self._t_turn_end is None:
-                self._t_turn_end = now
-                if not self._user_text:
-                    msgs = frame.context.get_messages()
-                    for m in reversed(msgs):
-                        if m.get("role") == "user":
-                            content = m.get("content", "")
-                            if isinstance(content, str):
-                                self._user_text = content.strip()
-                            break
+            # Ignore upstream context sync frames pushed by LLMAssistantAggregator
+            if data.direction != FrameDirection.DOWNSTREAM:
+                return
+            msgs = frame.context.get_messages()
+            user_msgs = [m for m in msgs if m.get("role") == "user"]
+            if len(user_msgs) <= self._last_user_msg_count:
+                return
+            self._last_user_msg_count = len(user_msgs)
+            self._t_turn_end = now
+            content = user_msgs[-1].get("content", "")
+            if isinstance(content, str) and content.strip():
+                self._user_text = content.strip()
         elif isinstance(frame, LLMTextFrame | AggregatedTextFrame):
+            # Ignore AggregatedTextFrames re-emitted by TTSService to avoid duplicating text
+            if type(data.source).__name__.endswith("TTSService"):
+                return
             if self._t_turn_end is None:
                 self._t_turn_end = self._t_stt_final or now
             if self._t_agent_first_chunk is None and frame.text.strip():

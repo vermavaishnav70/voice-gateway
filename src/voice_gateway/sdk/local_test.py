@@ -10,6 +10,7 @@ from typing import Any
 from voice_gateway.bridge.handler import AgentHandler
 from voice_gateway.bridge.inprocess import InProcessAgentSession
 from voice_gateway.contract.events import (
+    ErrorEvent,
     PlaybackFinished,
     SequenceGenerator,
     SessionEnded,
@@ -84,6 +85,8 @@ class LocalTextHarness:
         chunks: list[str] = []
         checkpoint: dict[str, Any] | None = None
         async for ev in self._session.events():
+            if isinstance(ev, ErrorEvent):
+                raise RuntimeError(f"Agent error ({ev.code}): {ev.message}")
             if isinstance(ev, Speak) and ev.turn_id == turn_id:
                 if ev.text:
                     chunks.append(ev.text)
