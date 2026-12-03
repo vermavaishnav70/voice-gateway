@@ -51,6 +51,47 @@
             }
           } catch (_) {}
           pc = new RTCPeerConnection({ iceServers });
+          let pcId = null;
+          let offerSent = false;
+          const pendingCandidates = [];
+
+          async function flushTrickle() {
+            if (!pcId || pendingCandidates.length === 0) return;
+            const batch = pendingCandidates.splice(0, pendingCandidates.length);
+            try {
+              await fetch("/api/loopback/offer", {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ pc_id: pcId, candidates: batch }),
+              });
+            } catch (_) {}
+          }
+
+          pc.onicecandidate = (ev) => {
+            if (!ev.candidate || !ev.candidate.candidate || !offerSent) return;
+            pendingCandidates.push({
+              candidate: ev.candidate.candidate,
+              sdp_mid: ev.candidate.sdpMid || "0",
+              sdp_mline_index: ev.candidate.sdpMLineIndex ?? 0,
+            });
+            flushTrickle();
+          };
+
+          const updateState = () => {
+            const cState = pc.connectionState;
+            const iState = pc.iceConnectionState;
+            if (cState === "connected" || iState === "connected" || iState === "completed") {
+              statusEl.textContent = "CONNECTED";
+              stopBtn.disabled = false;
+            } else if (cState === "failed" || iState === "failed") {
+              statusEl.textContent = "ERROR: ICE FAILED";
+              startBtn.disabled = false;
+              stopBtn.disabled = true;
+            }
+          };
+          pc.onconnectionstatechange = updateState;
+          pc.oniceconnectionstatechange = updateState;
+
           stream.getTracks().forEach((t) => pc.addTrack(t, stream));
           pc.ontrack = (ev) => {
             audioEl.srcObject = ev.streams[0] || new MediaStream([ev.track]);
@@ -60,7 +101,7 @@
           await pc.setLocalDescription(offer);
           await new Promise((r) => {
             if (pc.iceGatheringState === "complete") return r();
-            const t = setTimeout(r, 1200);
+            const t = setTimeout(r, 2500);
             pc.onicegatheringstatechange = () => {
               if (pc.iceGatheringState === "complete") {
                 clearTimeout(t);
@@ -68,6 +109,7 @@
               }
             };
           });
+          offerSent = true;
           const res = await fetch("/api/loopback/offer", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -75,9 +117,11 @@
           });
           if (!res.ok) throw new Error("Loopback offer failed: " + res.status);
           const ans = await res.json();
+          pcId = ans.pc_id || null;
           await pc.setRemoteDescription(new RTCSessionDescription({ sdp: ans.sdp, type: ans.type }));
-          statusEl.textContent = "CONNECTED";
+          await flushTrickle();
           stopBtn.disabled = false;
+          updateState();
         } catch (err) {
           statusEl.textContent = "ERROR: " + err.message;
           startBtn.disabled = false;

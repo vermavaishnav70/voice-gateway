@@ -259,6 +259,35 @@
 
         micStream.getTracks().forEach((track) => pc.addTrack(track, micStream));
 
+        let pcId = null;
+        let offerSent = false;
+        const pendingCandidates = [];
+
+        async function flushTrickleCandidates() {
+          if (!pcId || pendingCandidates.length === 0) return;
+          const batch = pendingCandidates.splice(0, pendingCandidates.length);
+          try {
+            await fetch("/api/offer", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ pc_id: pcId, candidates: batch }),
+            });
+          } catch (_) {
+            // non-fatal trickle failure
+          }
+        }
+
+        pc.onicecandidate = (ev) => {
+          if (!ev.candidate || !ev.candidate.candidate) return;
+          if (!offerSent) return;
+          pendingCandidates.push({
+            candidate: ev.candidate.candidate,
+            sdp_mid: ev.candidate.sdpMid || "0",
+            sdp_mline_index: ev.candidate.sdpMLineIndex ?? 0,
+          });
+          flushTrickleCandidates();
+        };
+
         pc.ontrack = (ev) => {
           const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
           if (audioElRef.current) {
@@ -268,21 +297,30 @@
           startAudioMeters(micStream, remoteStream);
         };
 
-        pc.onconnectionstatechange = () => {
-          if (pc.connectionState === "connected") {
+        const handleConnState = () => {
+          const cState = pc.connectionState;
+          const iState = pc.iceConnectionState;
+          if (cState === "connected" || iState === "connected" || iState === "completed") {
             setStatus("connected");
-          } else if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
-            setStatus("idle");
+          } else if (cState === "failed" || iState === "failed") {
+            setErrorMsg(
+              "WebRTC media failed to connect (ICE failed). Check network/TURN settings."
+            );
+            setStatus("error");
+          } else if (cState === "closed" || cState === "disconnected") {
+            setStatus((prev) => (prev === "error" ? "error" : "idle"));
           }
         };
+        pc.onconnectionstatechange = handleConnState;
+        pc.oniceconnectionstatechange = handleConnState;
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        // Wait briefly for ICE gathering
+        // Wait briefly for initial ICE + TURN relay gathering; late candidates trickle via PATCH
         await new Promise((resolve) => {
           if (pc.iceGatheringState === "complete") return resolve();
-          const timeout = setTimeout(resolve, 1500);
+          const timeout = setTimeout(resolve, 2500);
           pc.onicegatheringstatechange = () => {
             if (pc.iceGatheringState === "complete") {
               clearTimeout(timeout);
@@ -291,6 +329,7 @@
           };
         });
 
+        offerSent = true;
         const offerRes = await fetch("/api/offer", {
           method: "POST",
           headers: {
@@ -308,8 +347,10 @@
           throw new Error(err.detail || "WebRTC offer failed");
         }
         const answer = await offerRes.json();
+        pcId = answer.pc_id || null;
         await pc.setRemoteDescription(new RTCSessionDescription({ sdp: answer.sdp, type: answer.type }));
-        setStatus("connected");
+        await flushTrickleCandidates();
+        handleConnState();
       } catch (err) {
         setErrorMsg(err.message || String(err));
         setStatus("error");
