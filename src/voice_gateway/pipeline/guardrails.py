@@ -207,6 +207,13 @@ class SessionPolicyGuard:
                 speak_text=self._policy.profanity_warning_text,
             )
 
+        # 4b. Drop stray single-word noise / side-speech (e.g. "Sarah") when configured
+        tokens = cleaned.split()
+        if self._policy.min_user_words > 1 and len(tokens) < self._policy.min_user_words:
+            allowed = frozenset(w.lower().strip() for w in self._policy.allowed_single_words)
+            if not (len(tokens) == 1 and tokens[0] in allowed):
+                return InputVerdict(action="drop", reason="below_min_user_words")
+
         # 5. Session max turns budget
         if self._policy.max_turns > 0 and self._turn_count >= self._policy.max_turns:
             return InputVerdict(

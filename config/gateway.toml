@@ -9,10 +9,37 @@ cors_origins = ["http://127.0.0.1:7860", "http://localhost:7860"]
 # Primary provider: "gemini", "nvidia", or "fake"
 provider = "gemini"
 model = "gemini-3.5-transcribe-live"
-# Empty list = automatic language detection (BCP-47 codes e.g. ["en-US"] to hint)
-languages = []
+# Language hints (BCP-47) prevent open-world auto-detect hallucinations on short English/Indian-English phrases
+languages = ["en-IN", "en-US"]
 # Up to 1,000 domain terms / acronyms for custom vocabulary biasing
-vocabulary = ["Pipecat", "LangGraph", "WebRTC", "Redis", "Kubernetes", "PostgreSQL"]
+vocabulary = [
+    "Pipecat",
+    "LangGraph",
+    "WebRTC",
+    "WebSocket",
+    "Redis",
+    "Kubernetes",
+    "PostgreSQL",
+    "voice gateway",
+    "multi-agent",
+    "interview",
+    "interviewer",
+    "marks",
+    "score",
+    "scores",
+    "scoring",
+    "rubric",
+    "feedback",
+    "architecture",
+    "architectural",
+    "tradeoff",
+    "tradeoffs",
+    "latency",
+    "endpointing",
+    "interruption",
+    "backchannel",
+    "guardrails",
+]
 # Rotate Gemini Live STT session proactively before the 10-minute cap, only during silence
 rotate_after_s = 540.0
 # Optional failover chain tried in order when primary fails permanently (Gate 5)
@@ -47,13 +74,13 @@ backchannel_words = [
 ]
 vad_confidence = 0.7
 vad_start_secs = 0.2
-# Allow natural 0.4-0.7s breaths mid-sentence without flushing Gemini STT or SmartTurn
-vad_stop_secs = 0.85
+# Allow natural mid-sentence thinking breaths without flushing Gemini STT prematurely
+vad_stop_secs = 1.0
 use_smart_turn = true
 smart_turn_stop_secs = 3.5
-# Hold turn open when user pauses on hesitation starters ("so", "um", "well") or trailing conjunctions
+# Hold turn open when user pauses on hesitation starters, modal openers, or trailing conjunctions
 enable_incomplete_utterance_guard = true
-incomplete_hold_secs = 1.8
+incomplete_hold_secs = 3.0
 
 [bridge]
 # Default agent bridge mode: "inprocess", "websocket", or "hybrid"
@@ -104,6 +131,8 @@ max_consecutive_duplicate_replies = 0
 
 [agent_policies.interview]
 max_turns = 30
+# Drop stray single-word mic pickups (e.g. "Sarah") while allowing explicit intents ("yes", "no", "ready", "repeat")
+min_user_words = 2
 profanity_action = "warn_and_skip"
 max_profanity_warnings = 2
 enable_user_exit_phrases = true

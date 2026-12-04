@@ -124,6 +124,36 @@ def test_policy_guard_profanity_strikes_duration_and_turn_limits() -> None:
     assert v_dur.reason == "max_session_duration_reached"
 
 
+def test_policy_guard_drops_stray_single_words_when_min_user_words_is_two() -> None:
+    """Interview policy drops stray 1-word pickups while allowing explicit 1-word intents."""
+    cfg, _ = load_config(Path("config/gateway.toml"))
+    assert cfg.stt.languages == ["en-IN", "en-US"]
+    assert "marks" in cfg.stt.vocabulary
+
+    interview_pol = cfg.policy_for("interview")
+    assert interview_pol.min_user_words == 2
+    guard = SessionPolicyGuard(interview_pol)
+
+    # Stray single-word noise / side-speech is dropped silently without consuming a turn
+    v_noise = guard.check_user_input("Sarah")
+    assert v_noise.action == "drop"
+    assert v_noise.reason == "below_min_user_words"
+    assert guard.turn_count == 0
+
+    # Explicit single-word conversational intents still pass
+    for word in ("Hello", "Ready", "Yes", "No", "Repeat"):
+        v_ok = guard.check_user_input(word)
+        assert v_ok.action == "allow"
+
+    # Full multi-word question passes
+    v_q = guard.check_user_input("How many marks currently?")
+    assert v_q.action == "allow"
+
+    # Echo policy still permits single arbitrary words
+    echo_guard = SessionPolicyGuard(cfg.policy_for("echo"))
+    assert echo_guard.check_user_input("Sarah").action == "allow"
+
+
 def test_policy_guard_char_cap_and_loop_breaker() -> None:
     guard = SessionPolicyGuard(
         AgentPolicyConfig(

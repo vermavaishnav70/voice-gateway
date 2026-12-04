@@ -23,6 +23,7 @@ from voice_gateway.pipeline.guardrails import (
 from voice_gateway.pipeline.heard_text import HeardTextTap
 from voice_gateway.pipeline.turn_stop import (
     IncompleteUtteranceStopStrategy,
+    SilentVADUserTurnStartStrategy,
     is_incomplete_utterance,
 )
 
@@ -34,6 +35,7 @@ __all__ = [
     "InputVerdict",
     "OutputVerdict",
     "SessionPolicyGuard",
+    "SilentVADUserTurnStartStrategy",
     "VoicePipelineBundle",
     "build_loopback_pipeline",
     "build_user_turn_strategies",

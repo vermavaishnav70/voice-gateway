@@ -80,11 +80,11 @@ class TurnTakingConfig(BaseModel):
     )
     vad_confidence: float = 0.7
     vad_start_secs: float = 0.2
-    vad_stop_secs: float = 0.85
+    vad_stop_secs: float = 1.0
     use_smart_turn: bool = True
     smart_turn_stop_secs: float = 3.5
     enable_incomplete_utterance_guard: bool = True
-    incomplete_hold_secs: float = 1.8
+    incomplete_hold_secs: float = 3.0
 
 
 class BridgeConfig(BaseModel):
@@ -127,6 +127,41 @@ class AgentPolicyConfig(BaseModel):
 
     # Pre-agent input hygiene & safety
     min_user_chars: int = 2
+    min_user_words: int = 1
+    allowed_single_words: list[str] = Field(
+        default_factory=lambda: [
+            "yes",
+            "yeah",
+            "yep",
+            "no",
+            "nope",
+            "hello",
+            "hi",
+            "hey",
+            "ready",
+            "start",
+            "continue",
+            "next",
+            "repeat",
+            "pardon",
+            "sorry",
+            "thanks",
+            "bye",
+            "goodbye",
+            "stop",
+            "quit",
+            "exit",
+            "skip",
+            "pass",
+            "done",
+            "okay",
+            "ok",
+            "sure",
+            "correct",
+            "true",
+            "false",
+        ]
+    )
     profanity_action: Literal["pass", "warn_and_skip", "end_session"] = "warn_and_skip"
     max_profanity_warnings: int = 2
     extra_profanity_words: list[str] = Field(default_factory=list)

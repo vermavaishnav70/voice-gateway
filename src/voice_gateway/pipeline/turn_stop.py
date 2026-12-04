@@ -1,12 +1,22 @@
-"""Pause-safe user turn stop strategy (`IncompleteUtteranceStopStrategy`).
+"""Pause-safe user turn start/stop strategies.
 
-Paired with SmartTurn v3 under Pipecat's `StrategyMode.ALL`:
-- Complete utterances release immediately (0 ms added latency).
-- Solo hesitation starters ("So", "Um", "Well", "Like", "Actually", "Okay so")
-  or utterances ending on incomplete trailing conjunctions/prepositions/fillers
-  ("and", "but", "because", "to", "that", "um", "uh", or trailing comma) hold
-  the turn open for `hold_secs` so thinking pauses merge into one turn instead
-  of letting the bot interrupt mid-thought.
+Includes `SilentVADUserTurnStartStrategy` and `IncompleteUtteranceStopStrategy`.
+
+Fixes two real-world turn-taking failure modes:
+1. `SilentVADUserTurnStartStrategy`: starts a user turn on `VADUserStartedSpeakingFrame`
+   only when the bot is NOT speaking. This preserves `BackchannelFilterProcessor` +
+   `MinWordsUserTurnStartStrategy` interruption protection while the bot speaks, while
+   ensuring every normal user turn starts on VAD so SmartTurn v3 and
+   `IncompleteUtteranceStopStrategy` always see the full `VADStart -> audio -> VADStop ->
+   Transcription` lifecycle without state resets.
+2. `IncompleteUtteranceStopStrategy`: paired with SmartTurn v3 under Pipecat's
+   `StrategyMode.ALL`:
+   - Complete utterances release immediately (0 ms added latency).
+   - Thinking pauses, hesitation starters ("So", "Um", "Well", "Okay so"), hanging
+     modal/question openers ("Can you", "Can I", "Could you", "What is"), trailing
+     conjunctions/prepositions/articles/auxiliaries ("and", "the", "like", "is", "to"),
+     and verbless subject fragments ("Both the major architecture") hold the turn open
+     for `hold_secs` so natural thinking pauses merge into one complete turn.
 """
 
 from __future__ import annotations
@@ -17,6 +27,8 @@ import re
 
 from loguru import logger
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     Frame,
     InterimTranscriptionFrame,
     TranscriptionFrame,
@@ -24,6 +36,7 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.turns.types import ProcessFrameResult
+from pipecat.turns.user_start.base_user_turn_start_strategy import BaseUserTurnStartStrategy
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
 
 _STRIP_PUNCT_RE = re.compile(r"[^\w\s'-]+")
@@ -74,11 +87,15 @@ DEFAULT_HESITATION_PHRASES: frozenset[str] = frozenset(
         "so uh",
         "so like",
         "like um",
+        "you know",
+        "kind of",
+        "sort of",
     }
 )
 
 DEFAULT_INCOMPLETE_TAILS: frozenset[str] = frozenset(
     {
+        # Conjunctions & subordinators
         "and",
         "but",
         "or",
@@ -99,6 +116,9 @@ DEFAULT_INCOMPLETE_TAILS: frozenset[str] = frozenset(
         "who",
         "whom",
         "whose",
+        "whether",
+        "than",
+        # Prepositions
         "to",
         "of",
         "in",
@@ -111,7 +131,13 @@ DEFAULT_INCOMPLETE_TAILS: frozenset[str] = frozenset(
         "about",
         "as",
         "by",
-        "like",
+        "between",
+        "through",
+        "during",
+        "without",
+        "against",
+        "within",
+        # Articles, determiners & possessives
         "the",
         "a",
         "an",
@@ -119,15 +145,240 @@ DEFAULT_INCOMPLETE_TAILS: frozenset[str] = frozenset(
         "our",
         "your",
         "their",
+        "his",
+        "her",
+        "its",
         "this",
         "these",
         "those",
+        "both",
+        "either",
+        "neither",
+        # Fillers & hedges
+        "like",
         "um",
         "uh",
         "umm",
         "uhh",
         "hmm",
         "hm",
+        "just",
+        "also",
+        "very",
+        "really",
+        "actually",
+        "basically",
+        "literally",
+        "not",
+    }
+)
+
+# Auxiliaries/modals/copulas that require a following verb or complement unless part
+# of a short yes/no answer (e.g., "Yes I do", "No it isn't").
+_TRAILING_AUXILIARIES: frozenset[str] = frozenset(
+    {
+        "is",
+        "am",
+        "are",
+        "was",
+        "were",
+        "be",
+        "being",
+        "been",
+        "have",
+        "has",
+        "had",
+        "do",
+        "does",
+        "did",
+        "can",
+        "could",
+        "would",
+        "should",
+        "will",
+        "shall",
+        "may",
+        "might",
+        "must",
+    }
+)
+
+_SHORT_YES_NO_PREFIXES: frozenset[str] = frozenset({"yes", "yeah", "yep", "no", "nope"})
+
+# Openers where ending on a pronoun ("Can you", "Can I", "Could you", "Tell me", "What do you")
+# strongly indicates an unfinished question or request.
+_OPENING_AUX_OR_IMPERATIVE: frozenset[str] = frozenset(
+    {
+        "can",
+        "could",
+        "would",
+        "should",
+        "will",
+        "shall",
+        "may",
+        "might",
+        "do",
+        "does",
+        "did",
+        "are",
+        "is",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "let",
+        "tell",
+        "give",
+        "show",
+        "help",
+        "ask",
+    }
+)
+
+_TRAILING_PRONOUNS: frozenset[str] = frozenset(
+    {"i", "you", "we", "they", "he", "she", "it", "me", "us", "them"}
+)
+
+# Determiner/quantifier leads that often begin a subject phrase before a mid-thought pause
+# (e.g., "Both the major architecture", "The major architectural tradeoff").
+_SUBJECT_FRAGMENT_LEADS: frozenset[str] = frozenset(
+    {
+        "both",
+        "the",
+        "a",
+        "an",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "our",
+        "your",
+        "their",
+        "first",
+        "second",
+        "third",
+        "another",
+        "every",
+        "each",
+    }
+)
+
+# Common verbs/predicates indicating a determiner-led phrase already has a clause predicate.
+_COMMON_PREDICATE_WORDS: frozenset[str] = frozenset(
+    {
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "have",
+        "has",
+        "had",
+        "do",
+        "does",
+        "did",
+        "can",
+        "could",
+        "would",
+        "should",
+        "will",
+        "may",
+        "might",
+        "must",
+        "use",
+        "uses",
+        "used",
+        "work",
+        "works",
+        "worked",
+        "run",
+        "runs",
+        "ran",
+        "make",
+        "makes",
+        "made",
+        "take",
+        "takes",
+        "took",
+        "get",
+        "gets",
+        "got",
+        "give",
+        "gives",
+        "gave",
+        "go",
+        "goes",
+        "went",
+        "need",
+        "needs",
+        "needed",
+        "want",
+        "wants",
+        "wanted",
+        "help",
+        "helps",
+        "helped",
+        "handle",
+        "handles",
+        "handled",
+        "send",
+        "sends",
+        "sent",
+        "fail",
+        "fails",
+        "failed",
+        "pass",
+        "passes",
+        "passed",
+        "stop",
+        "stops",
+        "stopped",
+        "start",
+        "starts",
+        "started",
+        "keep",
+        "keeps",
+        "kept",
+        "let",
+        "lets",
+        "show",
+        "shows",
+        "showed",
+        "tell",
+        "tells",
+        "told",
+        "mean",
+        "means",
+        "meant",
+        "think",
+        "thinks",
+        "thought",
+        "know",
+        "knows",
+        "knew",
+        "see",
+        "sees",
+        "saw",
+        "say",
+        "says",
+        "said",
+        "done",
+        "ready",
+        "good",
+        "fine",
+        "great",
+        "correct",
+        "wrong",
+        "true",
+        "false",
+        "better",
+        "worse",
+        "faster",
+        "slower",
     }
 )
 
@@ -166,12 +417,72 @@ def is_incomplete_utterance(
     ):
         return True
 
-    # Ends with a hanging conjunction, preposition, article, or filler ("... and", "... um")
-    return tokens[-1] in incomplete_tails
+    last = tokens[-1]
+
+    # Ends with a hanging conjunction, preposition, article, or filler
+    if last in incomplete_tails:
+        return True
+
+    # Ends with a hanging auxiliary/modal ("The tradeoff is", "We can", "What is")
+    # unless it's a short yes/no reply ("Yes I do", "Yes we can", "No it isn't").
+    if last in _TRAILING_AUXILIARIES and not (
+        len(tokens) <= 3 and tokens[0] in _SHORT_YES_NO_PREFIXES
+    ):
+        return True
+
+    # Short unfinished question/request opener ending on a pronoun
+    # (e.g., "Can you", "Can I", "Could you", "What do you", "Tell me", "Let me")
+    if (
+        2 <= len(tokens) <= 3
+        and last in _TRAILING_PRONOUNS
+        and tokens[-2] in _OPENING_AUX_OR_IMPERATIVE
+    ):
+        return True
+
+    # Unpunctuated determiner-led subject fragment with no predicate verb
+    # (e.g., "Both the major architecture", "The major architectural tradeoff")
+    return (
+        2 <= len(tokens) <= 5
+        and not stripped.endswith((".", "?", "!"))
+        and tokens[0] in _SUBJECT_FRAGMENT_LEADS
+        and not any(tok in _COMMON_PREDICATE_WORDS for tok in tokens[1:])
+        and not any(tok.endswith(("ed", "ing")) for tok in tokens[1:])
+    )
+
+
+class SilentVADUserTurnStartStrategy(BaseUserTurnStartStrategy):
+    """Starts a user turn on VAD only when the bot is NOT speaking.
+
+    When the bot is silent, starting immediately on `VADUserStartedSpeakingFrame`
+    ensures downstream stop strategies (SmartTurn v3 and
+    `IncompleteUtteranceStopStrategy`) observe the full VAD start -> audio -> VAD stop
+    -> transcription lifecycle instead of having their state reset when the first
+    transcription arrives late.
+
+    When the bot IS speaking, VAD is ignored so `MinWordsUserTurnStartStrategy` and
+    `BackchannelFilterProcessor` continue blocking coughs and short backchannels.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._bot_speaking = False
+
+    async def handle_user_turn_started(self) -> None:
+        self._bot_speaking = False
+
+    async def process_frame(self, frame: Frame) -> ProcessFrameResult | None:
+        await super().process_frame(frame)
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self._bot_speaking = True
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self._bot_speaking = False
+        elif isinstance(frame, VADUserStartedSpeakingFrame) and not self._bot_speaking:
+            await self.report_user_turn_started()
+        return None
 
 
 class IncompleteUtteranceStopStrategy(BaseUserTurnStopStrategy):
-    """Holds end-of-turn during thinking pauses (`"So..."`, `"Um..."`, trailing `"and"`).
+    """Holds end-of-turn during thinking pauses (`"So..."`, `"Can you"`, trailing `"and"`).
 
     Designed to run alongside `TurnAnalyzerUserTurnStopStrategy` (SmartTurn v3)
     in `StrategyMode.ALL`:
@@ -183,7 +494,7 @@ class IncompleteUtteranceStopStrategy(BaseUserTurnStopStrategy):
     def __init__(
         self,
         *,
-        hold_secs: float = 1.8,
+        hold_secs: float = 3.0,
         hesitation_starters: frozenset[str] = DEFAULT_HESITATION_STARTERS,
         hesitation_phrases: frozenset[str] = DEFAULT_HESITATION_PHRASES,
         incomplete_tails: frozenset[str] = DEFAULT_INCOMPLETE_TAILS,
@@ -220,20 +531,22 @@ class IncompleteUtteranceStopStrategy(BaseUserTurnStopStrategy):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    async def _reset_turn(self, *, clear_vad_speaking: bool) -> None:
+    async def _reset_turn(self, *, clear_vad_state: bool) -> None:
         self._segments.clear()
         self._interim = ""
-        self._vad_stopped = False
         self._reported = False
-        if clear_vad_speaking:
+        if clear_vad_state:
             self._vad_speaking = False
+            self._vad_stopped = False
         await self._cancel_hold()
 
     async def handle_user_turn_started(self) -> None:
-        await self._reset_turn(clear_vad_speaking=False)
+        # Preserve `_vad_speaking` and `_vad_stopped` in case the turn started
+        # mid-utterance from a transcription (e.g. an interruption during bot speech).
+        await self._reset_turn(clear_vad_state=False)
 
     async def handle_user_turn_stopped(self) -> None:
-        await self._reset_turn(clear_vad_speaking=True)
+        await self._reset_turn(clear_vad_state=True)
 
     async def cleanup(self) -> None:
         await self._cancel_hold()
@@ -299,9 +612,12 @@ class IncompleteUtteranceStopStrategy(BaseUserTurnStopStrategy):
         elif isinstance(frame, InterimTranscriptionFrame):
             if frame.text.strip():
                 self._interim = frame.text.strip()
-                # New interim speech cancels any pending hold timer
-                if self._hold_task is not None and not self._hold_task.done():
-                    await self._cancel_hold()
+                if self._vad_speaking:
+                    if self._hold_task is not None and not self._hold_task.done():
+                        await self._cancel_hold()
+                elif self._vad_stopped:
+                    # Late interim after VAD stopped: re-evaluate instead of stranding the hold
+                    await self._evaluate()
         elif isinstance(frame, TranscriptionFrame):
             if frame.text.strip():
                 self._segments.append(frame.text.strip())

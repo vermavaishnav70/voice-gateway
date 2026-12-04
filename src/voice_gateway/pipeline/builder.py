@@ -36,7 +36,10 @@ from voice_gateway.config import GatewayConfig, Secrets, TurnTakingConfig
 from voice_gateway.pipeline.agent_processor import AgentBridgeProcessor
 from voice_gateway.pipeline.backchannel import BackchannelFilterProcessor
 from voice_gateway.pipeline.heard_text import HeardTextTap
-from voice_gateway.pipeline.turn_stop import IncompleteUtteranceStopStrategy
+from voice_gateway.pipeline.turn_stop import (
+    IncompleteUtteranceStopStrategy,
+    SilentVADUserTurnStartStrategy,
+)
 from voice_gateway.providers.factory import build_stt_processor, build_tts_processor
 from voice_gateway.providers.failover import ProviderHealthRegistry
 from voice_gateway.session.store import SessionStore
@@ -51,9 +54,12 @@ def build_user_turn_strategies(cfg: TurnTakingConfig) -> UserTurnStrategies:
             TranscriptionUserTurnStartStrategy(),
         ]
     else:
-        # Requires >= min_interruption_words while bot is speaking (1 word when silent),
-        # preventing coughs and short backchannels from interrupting playback.
+        # When bot is silent: start immediately on VAD so SmartTurn v3 and
+        # IncompleteUtteranceStopStrategy see the full VAD lifecycle.
+        # When bot is speaking: require >= min_interruption_words to prevent
+        # coughs and short backchannels from interrupting playback.
         start_strategies = [
+            SilentVADUserTurnStartStrategy(),
             MinWordsUserTurnStartStrategy(
                 min_words=cfg.min_interruption_words,
                 use_interim=True,
