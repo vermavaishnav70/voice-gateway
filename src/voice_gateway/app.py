@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,6 +42,7 @@ from voice_gateway.bridge.registry import AgentRegistry
 from voice_gateway.bridge.websocket import WebSocketBridge
 from voice_gateway.config import GatewayConfig, Secrets, load_config
 from voice_gateway.pipeline.builder import build_loopback_pipeline, build_voice_pipeline
+from voice_gateway.pipeline.s2s import build_s2s_pipeline
 from voice_gateway.providers.failover import ProviderHealthRegistry
 from voice_gateway.session.access import (
     SessionAccessError,
@@ -51,7 +52,7 @@ from voice_gateway.session.access import (
 from voice_gateway.session.manager import SessionManager
 from voice_gateway.session.redis_store import RedisSessionStore
 from voice_gateway.session.store import MemorySessionStore, SessionStore
-from voice_gateway.tracing.report import load_jsonl, summarize_records
+from voice_gateway.tracing.report import load_jsonl, summarize_by_mode, summarize_records
 
 
 class CreateSessionRequest(BaseModel):
@@ -59,6 +60,7 @@ class CreateSessionRequest(BaseModel):
     client_id: str = Field(default="browser", min_length=1, max_length=128)
     agent_config: dict[str, Any] = Field(default_factory=dict)
     resume_session_id: str | None = None
+    voice_mode: Literal["cascade", "s2s"] | None = None
 
 
 class OfferPayload(BaseModel):
@@ -247,6 +249,12 @@ def create_app(
             },
             "interruption_strategy": config.turn_taking.interruption_strategy,
             "bridge_mode": config.bridge.mode,
+            "turn_configured": bool(secrets.turn_urls_raw.strip()),
+            "voice_modes": {
+                "default": config.voice.default_mode,
+                "available": ["cascade", *(["s2s"] if config.voice.allow_s2s else [])],
+                "s2s_model": config.s2s.model if config.voice.allow_s2s else None,
+            },
             "active_sessions": session_manager.active_session_count,
             "max_concurrent_sessions": config.limits.max_concurrent_sessions,
         }
@@ -259,6 +267,7 @@ def create_app(
             "active_sessions": session_manager.active_session_count,
             "provider_health": health.snapshot(),
             "latency": summarize_records(records),
+            "latency_by_mode": summarize_by_mode(records),
         }
 
     @app.get("/api/agents")
@@ -279,6 +288,7 @@ def create_app(
                 client_id=body.client_id,
                 agent_config=body.agent_config,
                 resume_session_id=body.resume_session_id,
+                voice_mode=body.voice_mode,
             )
         except AgentUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -296,6 +306,7 @@ def create_app(
             "session_token": created.session_token,
             "expires_at": created.expires_at,
             "resumed": created.resumed,
+            "voice_mode": created.voice_mode,
         }
 
     @app.get("/api/sessions/{session_id}")
@@ -347,20 +358,32 @@ def create_app(
         )
         agent_session = await session_manager.open_agent_channel(session_id)
         task_ref: list[Any] = []
+        rec = await session_manager.get_session(session_id)
+        voice_mode = rec.voice_mode if rec is not None else config.voice.default_mode
 
         async def _on_policy_or_agent_end(_reason: str) -> None:
             if task_ref:
                 await task_ref[0].queue_frame(EndFrame())
 
-        bundle = build_voice_pipeline(
-            transport=transport,
-            agent_session=agent_session,
-            store=store,
-            config=config,
-            secrets=secrets,
-            health=health,
-            on_session_end=_on_policy_or_agent_end,
-        )
+        if voice_mode == "s2s":
+            bundle: Any = build_s2s_pipeline(
+                transport=transport,
+                agent_session=agent_session,
+                store=store,
+                config=config,
+                secrets=secrets,
+                on_session_end=_on_policy_or_agent_end,
+            )
+        else:
+            bundle = build_voice_pipeline(
+                transport=transport,
+                agent_session=agent_session,
+                store=store,
+                config=config,
+                secrets=secrets,
+                health=health,
+                on_session_end=_on_policy_or_agent_end,
+            )
         task_ref.append(bundle.task)
 
         @transport.event_handler("on_client_disconnected")
@@ -372,6 +395,7 @@ def create_app(
         try:
             await runner.run()
         finally:
+            bundle.tracer.flush_pending()
             await session_manager.end_session(session_id, reason="webrtc_closed")
 
     @app.post("/api/offer")

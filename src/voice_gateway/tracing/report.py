@@ -48,6 +48,16 @@ def summarize_records(records: list[dict[str, Any]]) -> dict[str, dict[str, floa
     return summary
 
 
+def summarize_by_mode(
+    records: list[dict[str, Any]],
+) -> dict[str, dict[str, dict[str, float | int]]]:
+    """Split turn records by `voice_mode` (older records without the field are cascade)."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for r in records:
+        groups.setdefault(str(r.get("voice_mode") or "cascade"), []).append(r)
+    return {mode: summarize_records(rows) for mode, rows in groups.items()}
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []

@@ -382,6 +382,7 @@ async def test_turn_tracer_ignores_upstream_context_and_duplicate_tts_text() -> 
     )
     fake_agent_src = type("AgentBridgeProcessor", (), {})()
     fake_tts_src = type("FakeTTSService", (), {})()
+    fake_sink_src = type("PipelineSink", (), {})()
     ctx = LLMContext()
 
     async def push(frame, direction=FrameDirection.DOWNSTREAM, src=fake_agent_src) -> None:
@@ -404,11 +405,19 @@ async def test_turn_tracer_ignores_upstream_context_and_duplicate_tts_text() -> 
     await push(LLMContextFrame(context=ctx))
     clock[0] = 1.402
     await push(AggregatedTextFrame(text="You said: Hello.", text_type=TextType.SENTENCE))
-    # TTSService re-emits AggregatedTextFrame — must NOT duplicate assistant_text
+    # TTSService and PipelineSink re-emit TTSTextFrame/AggregatedTextFrame — must NOT duplicate
     await push(
         AggregatedTextFrame(text="You said: Hello.", text_type=TextType.SENTENCE),
         src=fake_tts_src,
     )
+    await push(
+        TTSTextFrame(text="You said: Hello.", text_type=TextType.SENTENCE),
+        src=fake_sink_src,
+    )
+    # Late background VAD / Transcription while bot speaks must not overwrite timestamps
+    clock[0] = 2.000
+    await push(VADUserStoppedSpeakingFrame())
+    await push(TranscriptionFrame(text="mm-hmm", user_id="u", timestamp=""))
     clock[0] = 2.402
     await push(TTSAudioRawFrame(audio=b"\x00\x00", sample_rate=24000, num_channels=1))
     await push(BotStartedSpeakingFrame())
@@ -437,7 +446,10 @@ async def test_turn_tracer_ignores_upstream_context_and_duplicate_tts_text() -> 
 
     assert len(tracer.completed_turns) == 2
     t1, t2 = tracer.completed_turns
+    assert t1.user_text == "Hello"
     assert t1.assistant_text == "You said: Hello."
+    assert t1.endpointing_ms == pytest.approx(400.0, abs=1.0)
+    assert t1.stt_final_ms == pytest.approx(400.0, abs=1.0)
     assert t2.user_text == "Second turn"
     assert t2.assistant_text == "You said: Second turn."
     assert t2.endpointing_ms == pytest.approx(450.0, abs=1.0)

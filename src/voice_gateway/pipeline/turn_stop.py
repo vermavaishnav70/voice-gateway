@@ -494,7 +494,7 @@ class IncompleteUtteranceStopStrategy(BaseUserTurnStopStrategy):
     def __init__(
         self,
         *,
-        hold_secs: float = 3.0,
+        hold_secs: float = 2.2,
         hesitation_starters: frozenset[str] = DEFAULT_HESITATION_STARTERS,
         hesitation_phrases: frozenset[str] = DEFAULT_HESITATION_PHRASES,
         incomplete_tails: frozenset[str] = DEFAULT_INCOMPLETE_TAILS,

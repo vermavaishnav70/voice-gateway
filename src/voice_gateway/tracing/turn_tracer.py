@@ -14,6 +14,8 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    CancelFrame,
+    EndFrame,
     ErrorFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
@@ -21,6 +23,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
+    TTSTextFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -57,6 +60,7 @@ class TurnTiming:
     gateway_overhead_ms: float | None = None
     total_e2e_ms: float | None = None
     interruption_to_silence_ms: float | None = None
+    voice_mode: str = "cascade"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -110,6 +114,10 @@ class TurnTracer(BaseObserver):
 
     def set_active_turn_id(self, turn_id: str) -> None:
         self._current_turn_id = turn_id
+
+    def discard_current(self) -> None:
+        """Reset current in-flight timestamps when Layer 1 drops a noise turn."""
+        self._reset_current()
 
     def _record_and_flush(self) -> None:
         if self._t_turn_end is None and self._t_stt_final is None:
@@ -167,6 +175,11 @@ class TurnTracer(BaseObserver):
 
         now = self._clock()
 
+        if isinstance(frame, EndFrame | CancelFrame):
+            if type(data.destination).__name__ == "PipelineSink":
+                self.flush_pending()
+            return
+
         if isinstance(frame, ErrorFrame) and self._health is not None:
             prov_name = frame.processor.name if frame.processor else "unknown"
             is_timeout = (
@@ -177,15 +190,24 @@ class TurnTracer(BaseObserver):
             return
 
         if isinstance(frame, VADUserStartedSpeakingFrame):
-            if self._t_vad_start is None:
-                self._t_vad_start = now
+            if self._t_turn_end is None:
+                if self._t_vad_stop is not None:
+                    # A new utterance began before the prior VAD stop produced a turn.
+                    self._t_vad_start = now
+                    self._t_first_partial = None
+                    self._t_vad_stop = None
+                    self._t_stt_final = None
+                    self._user_text = ""
+                elif self._t_vad_start is None:
+                    self._t_vad_start = now
         elif isinstance(frame, InterimTranscriptionFrame):
             if self._t_first_partial is None and frame.text.strip():
                 self._t_first_partial = now
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
-            self._t_vad_stop = now
+            if self._t_turn_end is None:
+                self._t_vad_stop = now
         elif isinstance(frame, TranscriptionFrame):
-            if frame.text.strip():
+            if self._t_turn_end is None and frame.text.strip():
                 self._t_stt_final = now
                 self._user_text = (
                     f"{self._user_text} {frame.text}".strip()
@@ -206,8 +228,12 @@ class TurnTracer(BaseObserver):
             if isinstance(content, str) and content.strip():
                 self._user_text = content.strip()
         elif isinstance(frame, LLMTextFrame | AggregatedTextFrame):
-            # Ignore AggregatedTextFrames re-emitted by TTSService to avoid duplicating text
-            if type(data.source).__name__.endswith("TTSService"):
+            # Ignore TTSTextFrame (subclass of AggregatedTextFrame) and non-agent sources
+            # so ServiceSwitcher/TTS/PipelineSink re-emissions don't duplicate assistant_text.
+            if (
+                isinstance(frame, TTSTextFrame)
+                or type(data.source).__name__ != "AgentBridgeProcessor"
+            ):
                 return
             if self._t_turn_end is None:
                 self._t_turn_end = self._t_stt_final or now

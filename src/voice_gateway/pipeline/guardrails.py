@@ -98,14 +98,56 @@ def contains_profanity(
     return any(tok in lexicon for tok in tokens)
 
 
+_NON_COMMAND_EXIT_CONTEXTS = (
+    "you should",
+    "it should",
+    "we should",
+    "they should",
+    "system should",
+    "agent should",
+    "if you",
+    "when you",
+    "if we",
+    "when we",
+    "at this",
+    "on this",
+    "route it",
+    "then it",
+    "suppose",
+)
+
+_COMMAND_EXIT_PREFIXES = (
+    "please ",
+    "okay ",
+    "ok ",
+    "alright ",
+    "hey ",
+    "can we ",
+    "could we ",
+    "let s ",
+    "lets ",
+    "i want ",
+    "i d like ",
+    "id like ",
+    "we can ",
+    "just ",
+)
+
+
 def is_user_exit_command(text: str, exit_phrases: list[str]) -> bool:
-    """Return True if normalized user text contains a configured exit phrase."""
-    norm = f" {normalize_for_match(text)} "
-    if not norm.strip():
+    """Return True if normalized user text is a short, direct spoken exit command."""
+    norm = normalize_for_match(text)
+    tokens = norm.split()
+    if not tokens or len(tokens) > 10:
+        return False
+    padded = f" {norm} "
+    if any(f" {ctx} " in padded for ctx in _NON_COMMAND_EXIT_CONTEXTS):
+        return False
+    if len(tokens) > 7 and not norm.startswith(_COMMAND_EXIT_PREFIXES):
         return False
     for phrase in exit_phrases:
         p = normalize_for_match(phrase)
-        if p and f" {p} " in norm:
+        if p and f" {p} " in padded:
             return True
     return False
 

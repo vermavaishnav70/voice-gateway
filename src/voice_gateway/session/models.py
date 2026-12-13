@@ -31,3 +31,4 @@ class SessionRecord(BaseModel):
     transcript: list[TranscriptEntry] = Field(default_factory=list)
     agent_checkpoint: dict[str, Any] | None = None
     agent_config: dict[str, Any] = Field(default_factory=dict)
+    voice_mode: Literal["cascade", "s2s"] = "cascade"

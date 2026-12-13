@@ -56,10 +56,18 @@ def test_profanity_detection_english_and_hinglish_without_false_positives() -> N
 
 def test_user_exit_phrase_matching() -> None:
     phrases = AgentPolicyConfig().user_exit_phrases
+    assert is_user_exit_command("end the interview", phrases) is True
     assert is_user_exit_command("Okay, just end the interview.", phrases) is True
     assert is_user_exit_command("Your interview should be closed right now.", phrases) is True
     assert is_user_exit_command("Please stop the session now.", phrases) is True
     assert is_user_exit_command("Let us talk about interview system design.", phrases) is False
+    assert (
+        is_user_exit_command(
+            "So at this page you should end the interview and route it to a",
+            phrases,
+        )
+        is False
+    )
 
 
 def test_toml_per_agent_policy_inheritance() -> None:

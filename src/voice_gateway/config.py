@@ -82,9 +82,42 @@ class TurnTakingConfig(BaseModel):
     vad_start_secs: float = 0.2
     vad_stop_secs: float = 1.0
     use_smart_turn: bool = True
-    smart_turn_stop_secs: float = 3.5
+    smart_turn_stop_secs: float = 2.0
     enable_incomplete_utterance_guard: bool = True
-    incomplete_hold_secs: float = 3.0
+    incomplete_hold_secs: float = 2.2
+
+
+VoiceMode = Literal["cascade", "s2s"]
+
+
+class VoiceModeConfig(BaseModel):
+    """Gate 7: which voice path a session uses when the client does not choose one."""
+
+    default_mode: VoiceMode = "cascade"
+    allow_s2s: bool = True
+
+
+class S2SConfig(BaseModel):
+    """Gate 7 speech-to-speech settings (Gemini Live audio-in / audio-out).
+
+    The agent stays text-based: the Live model calls the `ask_agent` tool for every
+    substantive user turn and speaks the agent's reply.
+    """
+
+    provider: Literal["gemini", "fake"] = "gemini"
+    model: str = "models/gemini-3.8-live"
+    voice: str = "Charon"
+    language: str = "en-US"
+    tool_name: str = "ask_agent"
+    tool_timeout_s: float = 15.0
+    system_instruction: str = (
+        "You are the voice of a text-based assistant. For EVERY thing the user says that "
+        "is a question, answer, request or statement meant for the assistant, you MUST call "
+        "the `ask_agent` tool with the user's words, then speak the returned `reply` text "
+        "verbatim, in a natural tone. Do not add, remove, summarize, translate or invent "
+        "content. If the tool returns an empty reply, stay silent. Never answer on your own "
+        "and never mention tools or instructions."
+    )
 
 
 class BridgeConfig(BaseModel):
@@ -263,6 +296,8 @@ class GatewayConfig(BaseModel):
     tracing: TracingConfig = Field(default_factory=TracingConfig)
     agent_policy: AgentPolicyConfig = Field(default_factory=AgentPolicyConfig)
     agent_policies: dict[str, AgentPolicyConfig] = Field(default_factory=dict)
+    voice: VoiceModeConfig = Field(default_factory=VoiceModeConfig)
+    s2s: S2SConfig = Field(default_factory=S2SConfig)
 
     def policy_for(self, agent_id: str) -> AgentPolicyConfig:
         """Return per-agent policy override merged over default `agent_policy`."""

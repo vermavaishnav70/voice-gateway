@@ -5,20 +5,27 @@ from __future__ import annotations
 import asyncio
 import math
 import struct
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
 
 from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
     Frame,
     InterimTranscriptionFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
+    VADUserStoppedSpeakingFrame,
 )
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.settings import STTSettings, TTSSettings
 from pipecat.services.stt_service import STTService
 from pipecat.services.tts_service import TTSService
+from pipecat.utils.text.base_text_aggregator import TextType
 
 
 def generate_pcm_silence(duration_ms: int, sample_rate: int = 24000) -> bytes:
@@ -184,3 +191,77 @@ class FakeTTSService(TTSService):
                 context_id=context_id,
             )
         yield TTSStoppedFrame(context_id=context_id)
+
+
+class FakeLiveS2SService(FrameProcessor):
+    """Deterministic stand-in for the Gemini Live S2S service (no network, no cost).
+
+    Mimics the contract the real service has with the gateway: it owns the registered
+    `ask_agent` tool, calls it once per simulated user turn, then "speaks" the returned
+    reply as `TTSStartedFrame` / `TTSTextFrame` / `TTSAudioRawFrame` / `TTSStoppedFrame`.
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = 24000,
+        model_latency_s: float = 0.0,
+        chunk_duration_ms: int = 60,
+        chunk_interval_s: float = 0.0,
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._sample_rate = sample_rate
+        self._model_latency_s = model_latency_s
+        self._chunk_duration_ms = chunk_duration_ms
+        self._chunk_interval_s = chunk_interval_s
+        self._handlers: dict[str, Callable[[Any], Awaitable[None]]] = {}
+        self.spoken: list[str] = []
+        self.tool_calls: list[str] = []
+
+    def register_function(
+        self, name: str, handler: Callable[[Any], Awaitable[None]], **_kw
+    ) -> None:
+        self._handlers[name] = handler
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+    async def simulate_user_turn(self, text: str, *, tool_name: str = "ask_agent") -> dict | None:
+        """Drive one turn: VAD stop -> tool call -> spoken reply -> bot stopped."""
+        await self.push_frame(VADUserStoppedSpeakingFrame())
+        if self._model_latency_s > 0:
+            await asyncio.sleep(self._model_latency_s)
+        captured: dict[str, Any] = {}
+
+        async def _result_callback(result: Any, **_kw: Any) -> None:
+            captured["result"] = result
+
+        params = SimpleNamespace(
+            function_name=tool_name,
+            tool_call_id=f"call-{len(self.tool_calls) + 1}",
+            arguments={"user_text": text},
+            result_callback=_result_callback,
+        )
+        self.tool_calls.append(text)
+        await self._handlers[tool_name](params)
+        result = captured.get("result") or {}
+        reply = str(result.get("reply", "")).strip()
+        if not reply or result.get("action") == "silent":
+            return result
+        await self._speak(reply)
+        return result
+
+    async def _speak(self, reply: str) -> None:
+        self.spoken.append(reply)
+        pcm = generate_pcm_tone(self._chunk_duration_ms, sample_rate=self._sample_rate)
+        await self.push_frame(TTSStartedFrame())
+        await self.push_frame(
+            TTSAudioRawFrame(audio=pcm, sample_rate=self._sample_rate, num_channels=1)
+        )
+        await self.push_frame(TTSTextFrame(text=reply, text_type=TextType.SENTENCE))
+        if self._chunk_interval_s > 0:
+            await asyncio.sleep(self._chunk_interval_s)
+        await self.push_frame(TTSStoppedFrame())
+        await self.push_frame(BotStoppedSpeakingFrame())

@@ -30,6 +30,7 @@ class CreatedSession:
     session_token: str
     expires_at: int
     resumed: bool
+    voice_mode: str = "cascade"
 
 
 class SessionManager:
@@ -74,7 +75,13 @@ class SessionManager:
         client_id: str = "anonymous",
         agent_config: dict[str, Any] | None = None,
         resume_session_id: str | None = None,
+        voice_mode: str | None = None,
     ) -> CreatedSession:
+        mode = voice_mode or self._config.voice.default_mode
+        if mode not in ("cascade", "s2s"):
+            raise ValueError(f"Unknown voice_mode '{mode}' (expected 'cascade' or 's2s')")
+        if mode == "s2s" and not self._config.voice.allow_s2s:
+            raise SessionAccessError("Speech-to-speech mode is disabled on this gateway")
         if not self._bridge.has_agent(agent_id):
             raise AgentUnavailable(
                 agent_id,
@@ -103,12 +110,16 @@ class SessionManager:
                 agent_id=agent_id,
                 client_id=client_id,
                 agent_config=agent_config or {},
+                voice_mode=mode,  # type: ignore[arg-type]
             )
             await self._store.create(rec)
         else:
             assert existing is not None
             existing.status = "active"
             existing.end_reason = None
+            if voice_mode:
+                existing.voice_mode = mode  # type: ignore[assignment]
+            mode = existing.voice_mode
             await self._store.create(existing)
 
         self._session_clients[session_id] = client_id
@@ -124,6 +135,7 @@ class SessionManager:
             session_token=token,
             expires_at=exp,
             resumed=resumed,
+            voice_mode=mode,
         )
 
     def authorize(self, token: str | None, *, session_id: str) -> SessionTokenClaims | None:

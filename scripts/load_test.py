@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import platform
 import resource
+import sys
 import time
+from pathlib import Path
+from typing import Literal
 
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -32,7 +37,8 @@ from voice_gateway.bridge.registry import AgentRegistry
 from voice_gateway.config import BridgeConfig
 from voice_gateway.pipeline.agent_processor import AgentBridgeProcessor
 from voice_gateway.pipeline.heard_text import HeardTextTap
-from voice_gateway.providers.fake import FakeTTSService
+from voice_gateway.pipeline.s2s import AgentTurnRelay, S2SSessionProcessor, S2STurnTracer
+from voice_gateway.providers.fake import FakeLiveS2SService, FakeTTSService
 from voice_gateway.session.models import SessionRecord
 from voice_gateway.session.store import MemorySessionStore
 from voice_gateway.tracing.report import format_report, summarize_records
@@ -142,18 +148,85 @@ async def _run_one_session(
     return [t.to_dict() for t in tracer.completed_turns]
 
 
-async def run_benchmark(sessions: int, turns: int, tts_latency_s: float) -> dict:
+async def _run_one_s2s_session(
+    session_idx: int,
+    turns_per_session: int,
+    bridge: InProcessBridge,
+    store: MemorySessionStore,
+    model_latency_s: float,
+) -> list[dict]:
+    session_id = f"load-s2s-{session_idx}"
+    await store.create(SessionRecord(session_id=session_id, agent_id="faq", voice_mode="s2s"))
+    agent_session = await bridge.open_session(agent_id="faq", session_id=session_id)
+    tracer = S2STurnTracer(session_id=session_id, agent_id="faq", output_path=None)
+    heard_tap = HeardTextTap()
+    relay = AgentTurnRelay(
+        session=agent_session,
+        store=store,
+        heard_tap=heard_tap,
+        bridge_config=BridgeConfig(),
+        tracer=tracer,
+    )
+    llm = FakeLiveS2SService(model_latency_s=model_latency_s)
+
+    async def _ask_agent(params) -> None:
+        args = params.arguments or {}
+        res = await relay.ask(str(args.get("user_text", "")))
+        await params.result_callback(res.to_tool_payload())
+
+    llm.register_function("ask_agent", _ask_agent)
+    session_proc = S2SSessionProcessor(relay=relay, store=store)
+    pipeline = Pipeline([llm, session_proc, heard_tap])
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000),
+        observers=[tracer],
+    )
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
+
+    async def _feed() -> None:
+        questions = [
+            "What are your support hours?",
+            "How much does the Pro pricing plan cost?",
+            "How does provider failover work?",
+        ]
+        for t in range(turns_per_session):
+            q = questions[t % len(questions)]
+            await llm.simulate_user_turn(q)
+            await asyncio.sleep(0.01)
+        await worker.queue_frame(EndFrame())
+
+    runner_task = asyncio.create_task(runner.run())
+    await asyncio.sleep(0.03)
+    await _feed()
+    await runner_task
+    return [t.to_dict() for t in tracer.completed_turns]
+
+
+async def run_benchmark(
+    sessions: int,
+    turns: int,
+    tts_latency_s: float,
+    *,
+    voice_mode: Literal["cascade", "s2s"] = "cascade",
+) -> dict:
     reg = AgentRegistry()
     reg.register(FAQAgent())
     bridge = InProcessBridge(reg)
     store = MemorySessionStore()
 
     t0 = time.perf_counter()
-    results = await asyncio.gather(
-        *[_run_one_session(i, turns, bridge, store, tts_latency_s) for i in range(sessions)],
-        return_exceptions=True,
-    )
+    cpu0 = time.process_time()
+    if voice_mode == "s2s":
+        coros = [
+            _run_one_s2s_session(i, turns, bridge, store, tts_latency_s) for i in range(sessions)
+        ]
+    else:
+        coros = [_run_one_session(i, turns, bridge, store, tts_latency_s) for i in range(sessions)]
+    results = await asyncio.gather(*coros, return_exceptions=True)
     wall_s = time.perf_counter() - t0
+    cpu_s = time.process_time() - cpu0
 
     all_records: list[dict] = []
     errors = 0
@@ -163,17 +236,23 @@ async def run_benchmark(sessions: int, turns: int, tts_latency_s: float) -> dict
         else:
             all_records.extend(item)
 
-    rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+    raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # macOS ru_maxrss is in bytes; Linux is KiB
-    if rss_mb < 1.0:
-        rss_mb *= 1024
+    rss_mb = raw_rss / (1024 * 1024) if sys.platform == "darwin" else raw_rss / 1024.0
     return {
+        "voice_mode": voice_mode,
         "sessions": sessions,
         "turns_per_session": turns,
         "completed_turns": len(all_records),
         "errors": errors,
         "wall_s": round(wall_s, 3),
+        "cpu_s": round(cpu_s, 3),
+        "cpu_pct": round(100.0 * cpu_s / wall_s, 1) if wall_s > 0 else 0.0,
         "max_rss_mb": round(rss_mb, 1),
+        "provider_latency_ms": round(tts_latency_s * 1000.0, 1),
+        "platform": (
+            f"{platform.system()} {platform.machine()} / Python {platform.python_version()}"
+        ),
         "summary": summarize_records(all_records),
     }
 
@@ -182,16 +261,35 @@ async def _amain() -> None:
     parser = argparse.ArgumentParser(description="Voice Gateway concurrency benchmark")
     parser.add_argument("--turns", type=int, default=3)
     parser.add_argument("--tts-latency-ms", type=float, default=20.0)
+    parser.add_argument("--mode", choices=("cascade", "s2s", "both"), default="cascade")
+    parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
 
-    for n_sessions in (1, 10):
-        res = await run_benchmark(n_sessions, args.turns, args.tts_latency_ms / 1000.0)
-        print(
-            f"\n=== Load test: {n_sessions} concurrent session(s) x {args.turns} turns "
-            f"(completed={res['completed_turns']}, errors={res['errors']}, "
-            f"wall={res['wall_s']}s, max_rss={res['max_rss_mb']} MB) ==="
-        )
-        print(format_report(res["summary"]))
+    modes: tuple[Literal["cascade", "s2s"], ...] = (
+        ("cascade", "s2s") if args.mode == "both" else (args.mode,)
+    )
+    all_runs: list[dict] = []
+    for mode in modes:
+        for n_sessions in (1, 10):
+            res = await run_benchmark(
+                n_sessions,
+                args.turns,
+                args.tts_latency_ms / 1000.0,
+                voice_mode=mode,
+            )
+            all_runs.append(res)
+            print(
+                f"\n=== Load test [{mode}]: {n_sessions} session(s) x {args.turns} turns "
+                f"(completed={res['completed_turns']}, errors={res['errors']}, "
+                f"wall={res['wall_s']}s, cpu={res['cpu_s']}s ({res['cpu_pct']}%), "
+                f"max_rss={res['max_rss_mb']} MB) ==="
+            )
+            print(format_report(res["summary"]))
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(all_runs, indent=2), encoding="utf-8")
+        print(f"\nSaved JSON report to {args.json_out}")
 
 
 if __name__ == "__main__":

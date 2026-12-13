@@ -77,10 +77,25 @@ vad_start_secs = 0.2
 # Allow natural mid-sentence thinking breaths without flushing Gemini STT prematurely
 vad_stop_secs = 1.0
 use_smart_turn = true
-smart_turn_stop_secs = 3.5
+smart_turn_stop_secs = 2.0
 # Hold turn open when user pauses on hesitation starters, modal openers, or trailing conjunctions
 enable_incomplete_utterance_guard = true
-incomplete_hold_secs = 3.0
+incomplete_hold_secs = 2.2
+
+[voice]
+# Gate 7: "cascade" (STT -> agent -> TTS) or "s2s" (Gemini Live speech-to-speech).
+# Clients can pick per session with POST /api/sessions {"voice_mode": "s2s"}.
+default_mode = "cascade"
+allow_s2s = true
+
+[s2s]
+provider = "gemini"
+model = "models/gemini-3.8-live"
+voice = "Charon"
+language = "en-US"
+# The realtime model calls this tool once per user turn; the gateway relays it to the agent.
+tool_name = "ask_agent"
+tool_timeout_s = 15.0
 
 [bridge]
 # Default agent bridge mode: "inprocess", "websocket", or "hybrid"

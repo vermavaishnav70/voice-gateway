@@ -13,6 +13,7 @@
     const [agents, setAgents] = useState([]);
     const [health, setHealth] = useState(null);
     const [selectedAgent, setSelectedAgent] = useState("echo");
+    const [voiceMode, setVoiceMode] = useState("cascade");
     const [status, setStatus] = useState("idle"); // idle | connecting | connected | error
     const [errorMsg, setErrorMsg] = useState("");
     const [sessionInfo, setSessionInfo] = useState(null);
@@ -214,6 +215,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             agent_id: selectedAgent,
+            voice_mode: voiceMode,
             client_id: "browser-" + (window.localStorage.getItem("vg_cid") || (() => {
               const id = Math.random().toString(36).slice(2, 10);
               window.localStorage.setItem("vg_cid", id);
@@ -400,153 +402,253 @@
     }
 
     const isLive = status === "connected";
+    const busy = status === "connecting";
+    const statusLabel = { idle: "Idle", connecting: "Connecting", connected: "Live", error: "Error" }[status];
+    const activeSessions = health ? health.active_sessions + " / " + health.max_concurrent_sessions : null;
 
     return h(
       "div",
-      { className: "container" },
+      { className: "app" },
+
+      // fixed top rail: brand, live selects, status
       h(
-        "div",
-        { className: "disclosure", role: "alert" },
-        h(
-          "span",
-          null,
-          h("strong", null, "Notice: You are talking to an AI. "),
-          "Microphone audio is streamed live over WebRTC and is never saved to disk."
-        ),
-        h("a", { href: "/loopback", style: { color: "#fde68a", fontWeight: 600 } }, "Audio Loopback Test")
-      ),
-      h(
-        "div",
-        { className: "header" },
-        h("h1", null, "Voice Gateway"),
-        h(
-          "span",
-          { className: "badge" },
-          h("span", { className: "dot " + (isLive ? "live" : status === "error" ? "error" : "") }),
-          status.toUpperCase()
-        )
-      ),
-      h(
-        "div",
-        { className: "card" },
+        "header",
+        { className: "rail" },
         h(
           "div",
-          { className: "controls" },
+          { className: "brand" },
+          h("h1", { className: "brand-name" }, "Voice Gateway"),
+          h("span", { className: "brand-sub" }, "WebRTC console")
+        ),
+        h(
+          "div",
+          { className: "rail-fields" },
           h(
-            "label",
-            { htmlFor: "agent-select", style: { fontSize: "0.9rem", color: "var(--muted)" } },
-            "Agent:"
-          ),
-          h(
-            "select",
-            {
-              id: "agent-select",
-              value: selectedAgent,
-              disabled: isLive || status === "connecting",
-              onChange: (e) => setSelectedAgent(e.target.value),
-            },
-            agents.length > 0
-              ? agents.map((a) =>
-                  h(
-                    "option",
-                    { key: a.agent_id, value: a.agent_id },
-                    a.agent_id + " (" + a.transport + ")"
-                  )
-                )
-              : h("option", { value: "echo" }, "echo")
-          ),
-          !isLive
-            ? h(
-                "button",
-                { onClick: connect, disabled: status === "connecting" },
-                status === "connecting" ? "Connecting..." : "Start Voice Session"
-              )
-            : h("button", { className: "danger", onClick: disconnect }, "End Session"),
-          isLive &&
+            "div",
+            { className: "field" },
+            h("label", { className: "field-label", htmlFor: "agent-select" }, "Agent"),
             h(
-              "button",
-              { className: "secondary", onClick: toggleMute },
-              muted ? "Unmute Mic" : "Mute Mic"
+              "select",
+              {
+                id: "agent-select",
+                value: selectedAgent,
+                disabled: isLive || busy,
+                onChange: (e) => setSelectedAgent(e.target.value),
+              },
+              agents.length > 0
+                ? agents.map((a) =>
+                    h(
+                      "option",
+                      { key: a.agent_id, value: a.agent_id },
+                      a.agent_id + " (" + a.transport + ")"
+                    )
+                  )
+                : h("option", { value: "echo" }, "echo")
+            )
+          ),
+          h(
+            "div",
+            { className: "field" },
+            h("label", { className: "field-label", htmlFor: "mode-select" }, "Voice mode"),
+            h(
+              "select",
+              {
+                id: "mode-select",
+                value: voiceMode,
+                disabled: isLive || busy,
+                onChange: (e) => setVoiceMode(e.target.value),
+              },
+              h("option", { value: "cascade" }, "Cascade (STT + TTS)"),
+              (!health || (health.voice_modes && health.voice_modes.available.includes("s2s"))) &&
+                h("option", { value: "s2s" }, "Speech-to-speech (Gemini Live)")
+            )
+          )
+        ),
+        h(
+          "div",
+          { className: "rail-right" },
+          h("a", { className: "rail-link", href: "/loopback" }, "Loopback test"),
+          h(
+            "span",
+            { className: "badge", "aria-live": "polite" },
+            h("span", { className: "dot " + (isLive ? "live" : status === "error" ? "error" : "") }),
+            statusLabel
+          )
+        )
+      ),
+
+      h(
+        "main",
+        { className: "stage" },
+
+        // one primary control with the real state, mic level inside it
+        h(
+          "section",
+          { className: "console", "aria-label": "Session control" },
+          h("div", { className: "console-label" }, "Session"),
+          h(
+            "button",
+            {
+              className: "primary " + status,
+              onClick: isLive ? disconnect : connect,
+              disabled: busy,
+            },
+            h("span", { className: "primary-state" }, statusLabel),
+            h(
+              "span",
+              { className: "primary-action" },
+              isLive ? "End session" : busy ? "Getting microphone and link" : "Start voice session"
+            )
+          ),
+          h(
+            "div",
+            { className: "mic" + (muted ? " muted" : "") },
+            h(
+              "div",
+              { className: "mic-head" },
+              h("span", { className: "mic-label", id: "mic-label" }, muted ? "Mic level (muted)" : "Mic level"),
+              h("span", { className: "mic-value" }, isLive ? micLevel + "%" : "—")
+            ),
+            h(
+              "div",
+              {
+                className: "meter",
+                role: "meter",
+                "aria-labelledby": "mic-label",
+                "aria-valuemin": 0,
+                "aria-valuemax": 100,
+                "aria-valuenow": isLive ? micLevel : 0,
+              },
+              h("div", { className: "meter-fill", style: { width: (isLive ? micLevel : 0) + "%" } })
+            )
+          ),
+          isLive &&
+            h("button", { className: "ghost", onClick: toggleMute }, muted ? "Unmute mic" : "Mute mic"),
+          errorMsg &&
+            h("div", { className: "error", role: "alert" }, "Error: " + errorMsg),
+          health &&
+            h(
+              "div",
+              { className: "console-meta" },
+              h(
+                "div",
+                { className: "kv" },
+                h("span", null, "STT"),
+                h("span", null, health.stt.provider + " · " + health.stt.model)
+              ),
+              h(
+                "div",
+                { className: "kv" },
+                h("span", null, "TTS"),
+                h("span", null, health.tts.provider + " · " + health.tts.model)
+              ),
+              h(
+                "div",
+                { className: "kv" },
+                h("span", null, "Barge-in"),
+                h("span", null, health.interruption_strategy)
+              ),
+              sessionInfo &&
+                h(
+                  "div",
+                  { className: "kv" },
+                  h("span", null, "Session"),
+                  h("span", null, sessionInfo.session_id)
+                )
             ),
           h(
-            "div",
-            { className: "meter", title: "Microphone level" },
-            h("div", { className: "meter-fill", style: { width: micLevel + "%" } })
+            "p",
+            { className: "notice" },
+            h("strong", null, "Notice: you are talking to an AI. "),
+            "Microphone audio streams live over WebRTC and is never saved to disk."
           )
         ),
-        errorMsg &&
-          h(
-            "div",
-            { style: { color: "#fca5a5", marginTop: "10px", fontSize: "0.9rem" } },
-            "Error: " + errorMsg
-          ),
-        health &&
-          h(
-            "div",
-            { className: "status-row" },
-            h("span", null, "STT: " + health.stt.provider + " (" + health.stt.model + ")"),
-            h("span", null, "TTS: " + health.tts.provider + " (" + health.tts.model + ")"),
-            h("span", null, "Interruption: " + health.interruption_strategy),
-            sessionInfo && h("span", null, "Session: " + sessionInfo.session_id)
-          )
-      ),
-      h(
-        "div",
-        { className: "card" },
-        h("div", { className: "timings" }, [
-          h(
-            "div",
-            { className: "stat", key: "e2e" },
-            h("div", { className: "stat-label" }, "Client E2E (speech end -> audio)"),
-            h("div", { className: "stat-value" }, lastE2EMs !== null ? lastE2EMs + " ms" : "—")
-          ),
-          h(
-            "div",
-            { className: "stat", key: "int" },
-            h("div", { className: "stat-label" }, "Interrupt -> Silence"),
-            h(
-              "div",
-              { className: "stat-value" },
-              lastInterruptMs !== null ? lastInterruptMs + " ms" : "—"
-            )
-          ),
-          h(
-            "div",
-            { className: "stat", key: "sessions" },
-            h("div", { className: "stat-label" }, "Active Sessions"),
-            h(
-              "div",
-              { className: "stat-value" },
-              health ? health.active_sessions + " / " + health.max_concurrent_sessions : "—"
-            )
-          ),
-        ])
-      ),
-      h(
-        "div",
-        { className: "card" },
-        h("h3", { style: { marginTop: 0, fontSize: "1rem" } }, "Live Transcript"),
+
+        // transcript is the main surface
         h(
-          "div",
-          { className: "transcript" },
-          messages.length === 0 && !partialUser
-            ? h(
+          "section",
+          { className: "surface" },
+          h(
+            "div",
+            { className: "surface-head" },
+            h("h2", { className: "surface-title" }, "Live transcript"),
+            h(
+              "span",
+              { className: "surface-count" },
+              messages.length + (messages.length === 1 ? " line" : " lines")
+            )
+          ),
+          h(
+            "div",
+            { className: "transcript", "aria-live": "polite", "aria-label": "Transcript" },
+            messages.length === 0 && !partialUser
+              ? h(
+                  "p",
+                  { className: "empty" },
+                  "The transcript appears here. Start a session, then speak into your microphone."
+                )
+              : null,
+            messages.map((m) =>
+              h(
+                "div",
+                { key: m.id, className: "msg " + m.role },
+                h("div", { className: "meta" }, m.role),
+                m.text
+              )
+            ),
+            partialUser &&
+              h(
                 "div",
                 { className: "partial" },
-                "Start a session and speak into your microphone to see live captions."
+                h("span", { className: "partial-tag" }, "Live"),
+                partialUser
               )
-            : null,
-          messages.map((m) =>
-            h(
-              "div",
-              { key: m.id, className: "msg " + m.role },
-              h("div", { className: "meta" }, m.role.toUpperCase()),
-              m.text
-            )
-          ),
-          partialUser && h("div", { className: "partial" }, "Listening: " + partialUser)
+          )
         )
       ),
+
+      // mono readout strip
+      h(
+        "footer",
+        { className: "readout" },
+        h(
+          "div",
+          { className: "readout-item" },
+          h("span", { className: "readout-key" }, "Client E2E"),
+          h(
+            "span",
+            { className: "readout-val" + (lastE2EMs !== null ? " accent" : "") },
+            lastE2EMs !== null ? lastE2EMs + " ms" : "—"
+          )
+        ),
+        h(
+          "div",
+          { className: "readout-item" },
+          h("span", { className: "readout-key" }, "Speech end to silence"),
+          h(
+            "span",
+            { className: "readout-val" + (lastInterruptMs !== null ? " accent" : "") },
+            lastInterruptMs !== null ? lastInterruptMs + " ms" : "—"
+          )
+        ),
+        h(
+          "div",
+          { className: "readout-item" },
+          h("span", { className: "readout-key" }, "Sessions"),
+          h("span", { className: "readout-val" }, activeSessions || "—")
+        ),
+        h(
+          "div",
+          { className: "readout-item" },
+          h("span", { className: "readout-key" }, "Session id"),
+          h(
+            "span",
+            { className: "readout-val" },
+            sessionInfo ? sessionInfo.session_id.slice(0, 8) : "—"
+          )
+        )
+      ),
+
       h("audio", { ref: audioElRef, autoPlay: true, playsInline: true })
     );
   }

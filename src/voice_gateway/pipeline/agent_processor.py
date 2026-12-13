@@ -208,7 +208,8 @@ class AgentBridgeProcessor(FrameProcessor):
         await self._store.end(self._session.session_id, "agent_disconnected")
         if self._on_session_end is not None:
             await self._on_session_end("agent_disconnected")
-        await self.push_frame(EndFrame())
+        else:
+            await self.push_frame(EndFrame())
 
     async def _read_agent_events(self) -> None:
         try:
@@ -288,7 +289,8 @@ class AgentBridgeProcessor(FrameProcessor):
                 await self._store.end(self._session.session_id, "agent_loop_detected")
                 if self._on_session_end is not None:
                     await self._on_session_end("agent_loop_detected")
-                await self.push_frame(EndFrame())
+                else:
+                    await self.push_frame(EndFrame())
 
     async def _handle_stop_speaking(self, event: StopSpeaking) -> None:
         if event.turn_id != self._active_turn_id:
@@ -331,7 +333,8 @@ class AgentBridgeProcessor(FrameProcessor):
         await self._store.end(self._session.session_id, event.reason)
         if self._on_session_end is not None:
             await self._on_session_end(event.reason)
-        await self.push_frame(EndFrame())
+        else:
+            await self.push_frame(EndFrame())
 
     def _extract_latest_user_text(self, frame: LLMContextFrame) -> str | None:
         msgs = frame.context.get_messages()
@@ -357,6 +360,8 @@ class AgentBridgeProcessor(FrameProcessor):
         verdict = self._guard.check_user_input(text)
         if verdict.action == "drop":
             logger.debug(f"Policy dropped user turn ({verdict.reason}): {text!r}")
+            if self._tracer is not None:
+                self._tracer.discard_current()
             return
         if verdict.action == "warn_and_skip":
             logger.info(
@@ -367,12 +372,16 @@ class AgentBridgeProcessor(FrameProcessor):
             return
         if verdict.action == "end_session":
             logger.info(f"Policy ending session={self._session.session_id} reason={verdict.reason}")
+            turn_id = f"turn-{uuid.uuid4().hex[:10]}"
+            if self._tracer is not None:
+                self._tracer.set_active_turn_id(turn_id)
             if verdict.speak_text:
                 await self._speak_system_message(verdict.speak_text)
             await self._store.end(self._session.session_id, verdict.reason)
             if self._on_session_end is not None:
                 await self._on_session_end(verdict.reason)
-            await self.push_frame(EndFrame())
+            else:
+                await self.push_frame(EndFrame())
             return
 
         turn_id = f"turn-{uuid.uuid4().hex[:10]}"
@@ -532,5 +541,3 @@ class AgentBridgeProcessor(FrameProcessor):
             self._reader_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reader_task
-        if self._tracer is not None:
-            self._tracer.flush_pending()
