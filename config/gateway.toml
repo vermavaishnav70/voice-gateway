@@ -115,9 +115,11 @@ session_queue_maxsize = 64
 max_concurrent_sessions = 10
 max_sessions_per_client = 3
 session_token_ttl_s = 3600
+console_session_ttl_s = 604800
 # Transcript retention (text only; raw audio is never stored)
 transcript_ttl_s = 86400
 require_session_token = true
+require_api_key_for_sessions = true
 
 [tracing]
 log_dir = "logs"

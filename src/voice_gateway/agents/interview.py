@@ -13,6 +13,7 @@ Key guarantees from PLAN.md:
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -85,6 +86,21 @@ class _InterviewState:
             scored_turn_ids=set(data.get("scored_turn_ids", [])),
             completed=bool(data.get("completed", False)),
         )
+
+
+_CLARIFY_RE = re.compile(
+    r"\b("
+    r"what\s+do\s+you\s+mean|can\s+you\s+(?:clarify|repeat|rephrase)|"
+    r"could\s+you\s+(?:clarify|repeat|rephrase)|repeat\s+(?:the\s+question|that)|"
+    r"say\s+that\s+again|didn'?t\s+(?:catch|understand)"
+    r")\b",
+    re.I,
+)
+_DONT_KNOW_RE = re.compile(
+    r"\b(i\s+don'?t\s+know|i\s+can'?t\s+(?:recall|remember|answer)|skip\s+(?:this|it)|pass)\b",
+    re.I,
+)
+_CUTOFF_TAILS = frozenset({"and", "or", "but", "so", "will", "would", "can", "could", "to", "the"})
 
 
 def _score_answer(answer: str, keywords_csv: str) -> int:
@@ -171,27 +187,46 @@ class InterviewPanelAgent(AgentHandler):
         elif not state.completed:
             prev_idx = min(state.question_index - 1, len(self._questions) - 1)
             prev_q = self._questions[prev_idx]
-            # Never double-score a turn_id even on retry/interruption
-            if event.turn_id not in state.scored_turn_ids:
-                score = _score_answer(event.text, prev_q["keywords"])
-                state.scores[prev_q["topic"]] = score
-                state.scored_turn_ids.add(event.turn_id)
+            cleaned_words = re.sub(r"[^\w\s']", " ", event.text.lower()).split()
 
-            if state.question_index < len(self._questions):
-                next_q = self._questions[state.question_index]
-                reply_chunks.append(f"Got it, thank you for covering {prev_q['topic']}.")
-                reply_chunks.append(next_q["question"])
-                state.question_index += 1
-            else:
-                state.completed = True
-                avg = sum(state.scores.values()) / len(state.scores) if state.scores else 0.0
-                breakdown = ", ".join(
-                    f"{topic} {score} out of 5" for topic, score in state.scores.items()
-                )
-                reply_chunks.append("That wraps up all of our interview questions.")
+            if _CLARIFY_RE.search(event.text):
+                reply_chunks.append("Sure, let me re-state the question.")
+                reply_chunks.append(prev_q["question"])
+            elif (
+                1 <= len(cleaned_words) <= 4
+                and cleaned_words[-1] in _CUTOFF_TAILS
+                and not event.text.strip().endswith("?")
+            ):
                 reply_chunks.append(
-                    f"Your summary scorecard is: {breakdown}, for an average of {avg:.1f} out of 5."
+                    "It sounds like you got cut off. Go ahead and finish your thought."
                 )
+            else:
+                skipped = bool(_DONT_KNOW_RE.search(event.text))
+                # Never double-score a turn_id even on retry/interruption
+                if event.turn_id not in state.scored_turn_ids:
+                    score = 1 if skipped else _score_answer(event.text, prev_q["keywords"])
+                    state.scores[prev_q["topic"]] = score
+                    state.scored_turn_ids.add(event.turn_id)
+
+                if state.question_index < len(self._questions):
+                    next_q = self._questions[state.question_index]
+                    if skipped:
+                        reply_chunks.append("No problem, let's move on to the next question.")
+                    else:
+                        reply_chunks.append(f"Got it, thank you for covering {prev_q['topic']}.")
+                    reply_chunks.append(next_q["question"])
+                    state.question_index += 1
+                else:
+                    state.completed = True
+                    avg = sum(state.scores.values()) / len(state.scores) if state.scores else 0.0
+                    breakdown = ", ".join(
+                        f"{topic} {score} out of 5" for topic, score in state.scores.items()
+                    )
+                    reply_chunks.append("That wraps up all of our interview questions.")
+                    reply_chunks.append(
+                        f"Your summary scorecard is: {breakdown}, "
+                        f"for an average of {avg:.1f} out of 5."
+                    )
         else:
             reply_chunks.append(
                 "The interview is complete. Let me know if you want to review your scorecard."

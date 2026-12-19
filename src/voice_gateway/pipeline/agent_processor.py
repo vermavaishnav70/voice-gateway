@@ -96,6 +96,8 @@ class AgentBridgeProcessor(FrameProcessor):
         self._reader_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._stopping = False
+        self._session_ending = False
+        self._pending_end_reason: str | None = None
 
     @property
     def active_turn_id(self) -> str | None:
@@ -204,7 +206,10 @@ class AgentBridgeProcessor(FrameProcessor):
             f"Agent {self._session.agent_id} failed to reconnect within "
             f"{self._cfg.reconnect_wait_s}s; ending session {self._session.session_id}"
         )
+        self._session_ending = True
+        self._pending_end_reason = "agent_disconnected"
         await self._speak_system_message(self._cfg.disconnect_goodbye_text)
+        await self._push_caption({"type": "session.ended", "reason": "agent_disconnected"})
         await self._store.end(self._session.session_id, "agent_disconnected")
         if self._on_session_end is not None:
             await self._on_session_end("agent_disconnected")
@@ -285,7 +290,10 @@ class AgentBridgeProcessor(FrameProcessor):
                     f"Loop breaker tripped for agent={self._session.agent_id} "
                     f"session={self._session.session_id}; ending session"
                 )
+                self._session_ending = True
+                self._pending_end_reason = "agent_loop_detected"
                 await self._speak_system_message(self._guard.policy.duplicate_reply_fallback_text)
+                await self._push_caption({"type": "session.ended", "reason": "agent_loop_detected"})
                 await self._store.end(self._session.session_id, "agent_loop_detected")
                 if self._on_session_end is not None:
                     await self._on_session_end("agent_loop_detected")
@@ -329,7 +337,10 @@ class AgentBridgeProcessor(FrameProcessor):
                 "(allow_agent_end_session=False)"
             )
             return
+        self._session_ending = True
+        self._pending_end_reason = event.reason
         self._cancel_watchdog()
+        await self._push_caption({"type": "session.ended", "reason": event.reason})
         await self._store.end(self._session.session_id, event.reason)
         if self._on_session_end is not None:
             await self._on_session_end(event.reason)
@@ -355,7 +366,7 @@ class AgentBridgeProcessor(FrameProcessor):
         return str(content).strip()
 
     async def _start_turn(self, text: str) -> None:
-        if not text:
+        if not text or self._session_ending or self._stopping:
             return
         verdict = self._guard.check_user_input(text)
         if verdict.action == "drop":
@@ -372,11 +383,14 @@ class AgentBridgeProcessor(FrameProcessor):
             return
         if verdict.action == "end_session":
             logger.info(f"Policy ending session={self._session.session_id} reason={verdict.reason}")
+            self._session_ending = True
+            self._pending_end_reason = verdict.reason
             turn_id = f"turn-{uuid.uuid4().hex[:10]}"
             if self._tracer is not None:
                 self._tracer.set_active_turn_id(turn_id)
             if verdict.speak_text:
                 await self._speak_system_message(verdict.speak_text)
+            await self._push_caption({"type": "session.ended", "reason": verdict.reason})
             await self._store.end(self._session.session_id, verdict.reason)
             if self._on_session_end is not None:
                 await self._on_session_end(verdict.reason)
@@ -491,6 +505,8 @@ class AgentBridgeProcessor(FrameProcessor):
         if isinstance(frame, InterruptionFrame):
             await self._handle_interruption()
             await self.push_frame(frame, direction)
+            if self._session_ending and self._on_session_end is not None:
+                await self._on_session_end(self._pending_end_reason or "session_ended")
             return
 
         if isinstance(frame, InterimTranscriptionFrame):

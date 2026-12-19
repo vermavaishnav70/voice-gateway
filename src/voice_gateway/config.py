@@ -141,8 +141,10 @@ class LimitsConfig(BaseModel):
     max_concurrent_sessions: int = 10
     max_sessions_per_client: int = 3
     session_token_ttl_s: int = 3600
+    console_session_ttl_s: int = 604800
     transcript_ttl_s: int = 86400
     require_session_token: bool = True
+    require_api_key_for_sessions: bool = True
 
 
 class TracingConfig(BaseModel):
@@ -243,6 +245,8 @@ class Secrets(BaseSettings):
     google_api_key: SecretStr | None = Field(default=None, alias="GOOGLE_API_KEY")
     nvidia_api_key: SecretStr | None = Field(default=None, alias="NVIDIA_API_KEY")
     redis_url: str | None = Field(default=None, alias="GATEWAY_REDIS_URL")
+    database_url: str | None = Field(default=None, alias="DATABASE_URL")
+    gateway_database_url: str | None = Field(default=None, alias="GATEWAY_DATABASE_URL")
     admin_api_key: SecretStr = Field(
         default=SecretStr("dev-admin-key-change-me"), alias="GATEWAY_ADMIN_API_KEY"
     )
@@ -255,6 +259,14 @@ class Secrets(BaseSettings):
     turn_urls_raw: str = Field(default="", alias="GATEWAY_TURN_URLS")
     turn_username: str | None = Field(default=None, alias="GATEWAY_TURN_USERNAME")
     turn_credential: SecretStr | None = Field(default=None, alias="GATEWAY_TURN_CREDENTIAL")
+
+    def effective_database_url(self) -> str | None:
+        url = (self.gateway_database_url or self.database_url or "").strip()
+        if not url:
+            return None
+        if url.startswith("postgres://"):
+            return "postgresql://" + url[len("postgres://") :]
+        return url
 
     def ice_servers_json(self) -> list[dict]:
         """Return WebRTC RTCIceServer dicts (STUN + optional TURN)."""
@@ -331,6 +343,12 @@ def load_config(config_path: str | Path | None = None) -> tuple[GatewayConfig, S
         raw.setdefault("turn_taking", {})["interruption_strategy"] = strategy
     if bridge_mode := os.environ.get("GATEWAY_BRIDGE_MODE"):
         raw.setdefault("bridge", {})["mode"] = bridge_mode
+    if req_key := os.environ.get("GATEWAY_REQUIRE_SESSION_API_KEY"):
+        raw.setdefault("limits", {})["require_api_key_for_sessions"] = req_key.strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
     if cors_raw := os.environ.get("GATEWAY_CORS_ORIGINS"):
         raw.setdefault("server", {})["cors_origins"] = [
             o.strip() for o in cors_raw.split(",") if o.strip()

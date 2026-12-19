@@ -111,6 +111,12 @@ class TurnTracer(BaseObserver):
         self._user_text: str = ""
         self._assistant_chunks: list[str] = []
         self._interrupted: bool = False
+        # Staged timestamps for the next turn when the user barges in before
+        # BotStoppedSpeakingFrame flushes the interrupted turn.
+        self._next_vad_start: float | None = None
+        self._next_first_partial: float | None = None
+        self._next_vad_stop: float | None = None
+        self._next_stt_final: float | None = None
 
     def set_active_turn_id(self, turn_id: str) -> None:
         self._current_turn_id = turn_id
@@ -200,20 +206,34 @@ class TurnTracer(BaseObserver):
                     self._user_text = ""
                 elif self._t_vad_start is None:
                     self._t_vad_start = now
+            elif self._interrupted:
+                self._next_vad_start = now
+                self._next_first_partial = None
+                self._next_vad_stop = None
+                self._next_stt_final = None
         elif isinstance(frame, InterimTranscriptionFrame):
-            if self._t_first_partial is None and frame.text.strip():
-                self._t_first_partial = now
+            if frame.text.strip():
+                if self._t_turn_end is None:
+                    if self._t_first_partial is None:
+                        self._t_first_partial = now
+                elif self._interrupted and self._next_first_partial is None:
+                    self._next_first_partial = now
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             if self._t_turn_end is None:
                 self._t_vad_stop = now
+            elif self._interrupted:
+                self._next_vad_stop = now
         elif isinstance(frame, TranscriptionFrame):
-            if self._t_turn_end is None and frame.text.strip():
-                self._t_stt_final = now
-                self._user_text = (
-                    f"{self._user_text} {frame.text}".strip()
-                    if self._user_text
-                    else frame.text.strip()
-                )
+            if frame.text.strip():
+                if self._t_turn_end is None:
+                    self._t_stt_final = now
+                    self._user_text = (
+                        f"{self._user_text} {frame.text}".strip()
+                        if self._user_text
+                        else frame.text.strip()
+                    )
+                elif self._interrupted:
+                    self._next_stt_final = now
         elif isinstance(frame, LLMContextFrame):
             # Ignore upstream context sync frames pushed by LLMAssistantAggregator
             if data.direction != FrameDirection.DOWNSTREAM:
@@ -223,6 +243,23 @@ class TurnTracer(BaseObserver):
             if len(user_msgs) <= self._last_user_msg_count:
                 return
             self._last_user_msg_count = len(user_msgs)
+            # If a previous turn (e.g. an interrupted turn whose BotStoppedSpeakingFrame
+            # never arrived) is still open, flush it first so turns never merge or produce
+            # negative/zero clamped latencies.
+            if self._t_turn_end is not None or self._t_agent_first_chunk is not None:
+                staged = (
+                    self._next_vad_start,
+                    self._next_first_partial,
+                    self._next_vad_stop,
+                    self._next_stt_final,
+                )
+                self._record_and_flush()
+                (
+                    self._t_vad_start,
+                    self._t_first_partial,
+                    self._t_vad_stop,
+                    self._t_stt_final,
+                ) = staged
             self._t_turn_end = now
             content = user_msgs[-1].get("content", "")
             if isinstance(content, str) and content.strip():
@@ -242,10 +279,10 @@ class TurnTracer(BaseObserver):
             if frame.text:
                 self._assistant_chunks.append(frame.text)
         elif isinstance(frame, TTSAudioRawFrame):
-            if self._t_tts_first_audio is None:
+            if self._t_agent_first_chunk is not None and self._t_tts_first_audio is None:
                 self._t_tts_first_audio = now
         elif isinstance(frame, BotStartedSpeakingFrame):
-            if self._t_bot_started is None:
+            if self._t_agent_first_chunk is not None and self._t_bot_started is None:
                 self._t_bot_started = now
         elif isinstance(frame, InterruptionFrame):
             if self._t_agent_first_chunk is not None or self._t_bot_started is not None:

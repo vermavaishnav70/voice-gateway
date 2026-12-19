@@ -71,9 +71,13 @@ async def _running_gateway(
 @pytest.mark.asyncio
 async def test_ws_handshake_auth_version_and_duplicate_rejection() -> None:
     async with _running_gateway() as (_app, http_url, ws_url):
-        # 1. No agent connected -> POST /api/sessions refused with 503
+        # 1. No agent connected -> authenticated POST /api/sessions refused with 503
         async with httpx.AsyncClient(base_url=http_url) as client:
-            resp = await client.post("/api/sessions", json={"agent_id": "faq"})
+            resp = await client.post(
+                "/api/sessions",
+                json={"agent_id": "faq"},
+                headers={"Authorization": "Bearer key-faq"},
+            )
             assert resp.status_code == 503
 
         # 2. Invalid bearer key rejected

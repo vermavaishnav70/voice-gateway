@@ -455,3 +455,134 @@ async def test_turn_tracer_ignores_upstream_context_and_duplicate_tts_text() -> 
     assert t2.endpointing_ms == pytest.approx(450.0, abs=1.0)
     assert t2.agent_first_ms == pytest.approx(5.0, abs=1.0)
     assert t2.tts_first_audio_ms == pytest.approx(1000.0, abs=1.0)
+
+
+@pytest.mark.asyncio
+async def test_turn_tracer_flushes_interrupted_turn_before_next_turn() -> None:
+    """Interrupted turns without BotStoppedSpeakingFrame must not bleed into the next turn."""
+    from pipecat.frames.frames import AggregatedTextFrame
+    from pipecat.observers.base_observer import FramePushed
+    from pipecat.utils.text.base_text_aggregator import TextType
+
+    clock = [1.0]
+    tracer = TurnTracer(
+        session_id="int-leak-1",
+        agent_id="interview",
+        output_path=None,
+        clock=lambda: clock[0],
+    )
+
+    class _FakeAgentProc:
+        pass
+
+    _FakeAgentProc.__name__ = "AgentBridgeProcessor"
+    agent_src = _FakeAgentProc()
+
+    async def push(frame, direction=FrameDirection.DOWNSTREAM, source=None):
+        await tracer.on_push_frame(
+            FramePushed(
+                source=source or agent_src,
+                destination=object(),
+                frame=frame,
+                direction=direction,
+                timestamp=int(clock[0] * 1_000_000_000),
+            )
+        )
+
+    # Turn 1 starts, plays audio, and gets interrupted WITHOUT BotStoppedSpeakingFrame arriving
+    ctx = LLMContext()
+    ctx.add_message({"role": "user", "content": "First answer"})
+    clock[0] = 1.000
+    await push(VADUserStartedSpeakingFrame())
+    clock[0] = 1.500
+    await push(VADUserStoppedSpeakingFrame())
+    clock[0] = 1.700
+    await push(TranscriptionFrame(text="First answer", user_id="u", timestamp=""))
+    await push(LLMContextFrame(context=ctx))
+    clock[0] = 1.710
+    await push(AggregatedTextFrame(text="First reply.", text_type=TextType.SENTENCE))
+    clock[0] = 1.910
+    await push(TTSAudioRawFrame(audio=b"\x00\x00", sample_rate=24000, num_channels=1))
+    await push(BotStartedSpeakingFrame())
+    clock[0] = 2.100
+    await push(InterruptionFrame())
+
+    # Turn 2 begins right after interruption while Turn 1 still never saw BotStoppedSpeakingFrame
+    clock[0] = 5.000
+    await push(VADUserStartedSpeakingFrame())
+    clock[0] = 5.500
+    await push(VADUserStoppedSpeakingFrame())
+    clock[0] = 5.750
+    ctx.add_message({"role": "user", "content": "Second answer"})
+    await push(TranscriptionFrame(text="Second answer", user_id="u", timestamp=""))
+    await push(LLMContextFrame(context=ctx))
+    clock[0] = 5.760
+    await push(AggregatedTextFrame(text="Second reply.", text_type=TextType.SENTENCE))
+    clock[0] = 5.960
+    await push(TTSAudioRawFrame(audio=b"\x00\x00", sample_rate=24000, num_channels=1))
+    await push(BotStartedSpeakingFrame())
+    clock[0] = 6.500
+    await push(BotStoppedSpeakingFrame())
+
+    assert len(tracer.completed_turns) == 2
+    t1, t2 = tracer.completed_turns
+    assert t1.interrupted is True
+    assert t1.assistant_text == "First reply."
+    assert t2.interrupted is False
+    assert t2.user_text == "Second answer"
+    assert t2.assistant_text == "Second reply."
+    assert t2.endpointing_ms == pytest.approx(250.0, abs=1.0)
+    assert t2.agent_first_ms == pytest.approx(10.0, abs=1.0)
+    assert t2.tts_first_audio_ms == pytest.approx(200.0, abs=1.0)
+    assert t2.total_e2e_ms == pytest.approx(460.0, abs=1.0)
+
+
+@pytest.mark.asyncio
+async def test_interview_agent_clarification_cutoff_and_skip() -> None:
+    """Built-in interview agent handles clarification, cut-off fragments, and skips cleanly."""
+    from voice_gateway.agents.interview import InterviewPanelAgent
+
+    reg = AgentRegistry()
+    reg.register(InterviewPanelAgent())
+    bridge = InProcessBridge(reg)
+    sess = await bridge.open_session(agent_id="interview", session_id="int-clarify-1")
+    seq = 2
+
+    async def ask(text: str) -> str:
+        nonlocal seq
+        tid = f"t-{seq}"
+        await sess.send(
+            TranscriptFinal(
+                agent_id="interview",
+                session_id="int-clarify-1",
+                seq=seq,
+                turn_id=tid,
+                text=text,
+            )
+        )
+        seq += 1
+        parts: list[str] = []
+        async for ev in sess.events():
+            if ev.type == "speak" and ev.turn_id == tid:
+                if ev.text:
+                    parts.append(ev.text)
+                if ev.final:
+                    break
+        return " ".join(parts)
+
+    r1 = await ask("Hello.")
+    assert "system design interview" in r1.lower()
+
+    # Clarification should re-state question without scoring or advancing
+    r2 = await ask("What do you mean by it?")
+    assert "re-state" in r2.lower()
+    assert "good point" not in r2.lower()
+
+    # Cut-off fragment should ask to finish without scoring
+    r3 = await ask("So I will")
+    assert "cut off" in r3.lower()
+
+    # Skip should move on politely instead of praising
+    r4 = await ask("I can't recall that.")
+    assert "move on" in r4.lower()
+    await sess.close()

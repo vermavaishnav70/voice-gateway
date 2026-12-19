@@ -37,6 +37,7 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InterruptionFrame,
+    OutputTransportMessageUrgentFrame,
     StartFrame,
     TTSAudioRawFrame,
     VADUserStartedSpeakingFrame,
@@ -160,6 +161,8 @@ class S2STurnTracer(BaseObserver):
             if type(data.destination).__name__ == "PipelineSink":
                 self.flush_pending()
         elif isinstance(frame, VADUserStartedSpeakingFrame):
+            if self._interrupted and self._t_tool_start is not None:
+                self.flush_pending()
             if self._t_tool_end is None:
                 self._t_vad_stop = None
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
@@ -229,6 +232,7 @@ class AgentTurnRelay:
         policy: AgentPolicyConfig | None = None,
         tracer: S2STurnTracer | None = None,
         tool_timeout_s: float | None = None,
+        on_caption: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self._session = session
         self._store = store
@@ -236,6 +240,7 @@ class AgentTurnRelay:
         self._cfg = bridge_config
         self._guard = SessionPolicyGuard(policy or AgentPolicyConfig())
         self._tracer = tracer
+        self._on_caption = on_caption
         self._timeout_s = (
             tool_timeout_s if tool_timeout_s is not None else bridge_config.turn_timeout_s
         )
@@ -291,8 +296,15 @@ class AgentTurnRelay:
         except Exception as exc:
             logger.exception(f"S2S agent reader crashed for {self._session.session_id}: {exc}")
 
+    async def _emit_caption(self, payload: dict[str, Any]) -> None:
+        if self._on_caption is not None:
+            with contextlib.suppress(Exception):
+                await self._on_caption(payload)
+
     async def ask(self, user_text: str) -> RelayResult:
         """Forward one user turn to the agent and return the guarded reply text."""
+        if self.pending_end_reason is not None or self._stopping:
+            return RelayResult(reply="", action="silent")
         self.start()
         text = (user_text or "").strip()
         verdict = self._guard.check_user_input(text)
@@ -301,12 +313,16 @@ class AgentTurnRelay:
                 self._tracer.discard_current()
             return RelayResult(reply="", action="silent")
         if verdict.action == "warn_and_skip":
-            return RelayResult(reply=verdict.speak_text or "", action="reply")
+            warn_text = verdict.speak_text or ""
+            if warn_text:
+                await self._emit_caption({"type": "caption.system", "text": warn_text})
+            return RelayResult(reply=warn_text, action="reply")
         if verdict.action == "end_session":
             self.pending_end_reason = verdict.reason
-            return RelayResult(
-                reply=verdict.speak_text or "", action="end", end_reason=verdict.reason
-            )
+            goodbye = verdict.speak_text or ""
+            if goodbye:
+                await self._emit_caption({"type": "caption.system", "text": goodbye})
+            return RelayResult(reply=goodbye, action="end", end_reason=verdict.reason)
 
         turn_id = f"turn-{uuid.uuid4().hex[:10]}"
         self._active_turn_id = turn_id
@@ -319,6 +335,9 @@ class AgentTurnRelay:
             self._tracer.on_tool_start(turn_id, text)
         await self._store.append_transcript(
             self._session.session_id, TranscriptEntry(role="user", text=text, turn_id=turn_id)
+        )
+        await self._emit_caption(
+            {"type": "caption.user", "turn_id": turn_id, "text": text, "final": True}
         )
         await self._session.send(
             TranscriptFinal(
@@ -386,6 +405,10 @@ class AgentTurnRelay:
             self.pending_end_reason = "agent_loop_detected"
         if self._tracer is not None:
             self._tracer.on_tool_end(reply)
+        if reply:
+            await self._emit_caption(
+                {"type": "caption.assistant", "turn_id": turn_id, "text": reply, "final": True}
+            )
         action = "end" if self.pending_end_reason and loop_tripped else "reply"
         return RelayResult(
             reply=reply,
@@ -421,6 +444,9 @@ class AgentTurnRelay:
         self._active_turn_id = None
         self._reply_finished = False
         await self._send_interrupted(turn_id, heard)
+        await self._emit_caption(
+            {"type": "turn.interrupted", "turn_id": turn_id, "heard_text": heard}
+        )
 
     async def on_playback_finished(self) -> None:
         turn_id = self._active_turn_id
@@ -489,6 +515,12 @@ class S2SSessionProcessor(FrameProcessor):
         if self._ended:
             return
         self._ended = True
+        with contextlib.suppress(Exception):
+            await self.push_frame(
+                OutputTransportMessageUrgentFrame(
+                    message={"type": "session.ended", "reason": reason}
+                )
+            )
         await self._store.end(self._relay._session.session_id, reason)  # noqa: SLF001
         if self._on_session_end is not None:
             await self._on_session_end(reason)
@@ -513,6 +545,8 @@ class S2SSessionProcessor(FrameProcessor):
             await self._relay.shutdown("pipeline_ended")
         elif isinstance(frame, InterruptionFrame):
             await self._relay.on_user_interrupted()
+            if self._relay.pending_end_reason:
+                await self._end_session(self._relay.pending_end_reason)
         elif isinstance(frame, BotStoppedSpeakingFrame):
             await self._relay.on_playback_finished()
             if self._relay.pending_end_reason:
@@ -554,6 +588,7 @@ def build_live_service(s2s: S2SConfig, secrets: Secrets) -> Any:
     return GeminiLiveLLMService(
         api_key=secrets.google_api_key.get_secret_value(),
         tools=ToolsSchema(standard_tools=[tool]),
+        inference_on_context_initialization=False,
         settings=GeminiLiveLLMService.Settings(
             model=s2s.model,
             voice=s2s.voice,
@@ -596,6 +631,12 @@ def build_s2s_pipeline(
         output_path=turns_path,
         log_transcripts=config.tracing.log_transcripts,
     )
+    session_proc_ref: list[S2SSessionProcessor] = []
+
+    async def _push_caption(payload: dict[str, Any]) -> None:
+        if session_proc_ref:
+            await session_proc_ref[0].push_frame(OutputTransportMessageUrgentFrame(message=payload))
+
     relay = AgentTurnRelay(
         session=agent_session,
         store=store,
@@ -604,6 +645,7 @@ def build_s2s_pipeline(
         policy=config.policy_for(agent_session.agent_id),
         tracer=tracer,
         tool_timeout_s=s2s.tool_timeout_s,
+        on_caption=_push_caption,
     )
 
     async def _ask_agent(params: Any) -> None:
@@ -629,6 +671,7 @@ def build_s2s_pipeline(
         user_params=LLMUserAggregatorParams(vad_analyzer=vad),
     )
     session_proc = S2SSessionProcessor(relay=relay, store=store, on_session_end=on_session_end)
+    session_proc_ref.append(session_proc)
 
     pipeline = Pipeline(
         [

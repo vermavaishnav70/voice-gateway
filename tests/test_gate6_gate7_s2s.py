@@ -55,11 +55,13 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
         voice=VoiceModeConfig(default_mode="cascade", allow_s2s=True),
     )
     secrets = Secrets(
+        GATEWAY_ADMIN_API_KEY="admin-secret",
         GATEWAY_TURN_URLS="turn:relay.example.com:3478?transport=tcp",
         GATEWAY_TURN_USERNAME="u",
         GATEWAY_TURN_CREDENTIAL="p",
     )
     app = create_app(config=cfg, secrets=secrets, register_default_inprocess_agents=True)
+    admin_hdr = {"X-Admin-Key": "admin-secret"}
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client:
@@ -69,7 +71,9 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
         assert set(h["voice_modes"]["available"]) == {"cascade", "s2s"}
 
         # Default session uses cascade
-        r_default = await client.post("/api/sessions", json={"agent_id": "faq", "client_id": "c1"})
+        r_default = await client.post(
+            "/api/sessions", json={"agent_id": "faq", "client_id": "c1"}, headers=admin_hdr
+        )
         assert r_default.status_code == 201
         assert r_default.json()["voice_mode"] == "cascade"
 
@@ -77,6 +81,7 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
         r_s2s = await client.post(
             "/api/sessions",
             json={"agent_id": "interview", "client_id": "c1", "voice_mode": "s2s"},
+            headers=admin_hdr,
         )
         assert r_s2s.status_code == 201
         assert r_s2s.json()["voice_mode"] == "s2s"
@@ -91,7 +96,9 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
         voice=VoiceModeConfig(default_mode="cascade", allow_s2s=False),
     )
     app_disabled = create_app(
-        config=cfg_disabled, secrets=Secrets(), register_default_inprocess_agents=True
+        config=cfg_disabled,
+        secrets=Secrets(GATEWAY_ADMIN_API_KEY="admin-secret"),
+        register_default_inprocess_agents=True,
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app_disabled), base_url="http://gw.local"
@@ -99,6 +106,7 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
         r_denied = await client.post(
             "/api/sessions",
             json={"agent_id": "faq", "client_id": "c1", "voice_mode": "s2s"},
+            headers=admin_hdr,
         )
         assert r_denied.status_code == 403
 
@@ -280,3 +288,46 @@ async def test_gate6_s2s_load_and_gate7_mode_parity() -> None:
     for agent_id, stats in cmp["parity_by_agent"].items():
         assert stats["exact_reply_matches"] == stats["turns"], f"Mismatch for {agent_id}"
         assert stats["cascade_transcript_entries"] == stats["s2s_transcript_entries"]
+
+
+@pytest.mark.asyncio
+async def test_s2s_live_service_config_and_relay_captions() -> None:
+    from voice_gateway.config import S2SConfig
+    from voice_gateway.pipeline.s2s import build_live_service
+
+    live = build_live_service(S2SConfig(), Secrets(GOOGLE_API_KEY="fake-test-key"))
+    assert live._inference_on_context_initialization is False  # noqa: SLF001
+
+    reg = AgentRegistry()
+    reg.register(FAQAgent())
+    bridge = InProcessBridge(reg)
+    store = MemorySessionStore()
+    await store.create(SessionRecord(session_id="s2s-cap-1", agent_id="faq", voice_mode="s2s"))
+    agent_session = await bridge.open_session(agent_id="faq", session_id="s2s-cap-1")
+
+    captions: list[dict] = []
+
+    async def _on_caption(payload: dict) -> None:
+        captions.append(payload)
+
+    relay = AgentTurnRelay(
+        session=agent_session,
+        store=store,
+        heard_tap=HeardTextTap(),
+        bridge_config=BridgeConfig(),
+        on_caption=_on_caption,
+    )
+    try:
+        res = await relay.ask("What are your support hours?")
+        assert "Monday" in res.reply
+        types = [c["type"] for c in captions]
+        assert "caption.user" in types
+        assert "caption.assistant" in types
+
+        # After end_session is triggered, further ask() calls stay silent
+        end_res = await relay.ask("please end the session")
+        assert end_res.action == "end"
+        after_end = await relay.ask("are you still there?")
+        assert after_end.action == "silent" and after_end.reply == ""
+    finally:
+        await relay.shutdown("test_done")

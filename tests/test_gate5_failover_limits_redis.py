@@ -218,22 +218,37 @@ async def test_http_session_access_limits_and_admin_key_rotation() -> None:
     app = create_app(config=cfg, secrets=secrets, register_default_inprocess_agents=True)
 
     transport = httpx.ASGITransport(app=app)
+    admin_hdr = {"X-Admin-Key": "admin-secret"}
     async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client:
+        # Unauthenticated POST /api/sessions is rejected with 401
+        r_unauth = await client.post("/api/sessions", json={"agent_id": "echo", "client_id": "A"})
+        assert r_unauth.status_code == 401
+
         # Create 2 sessions for client A (allowed)
-        r1 = await client.post("/api/sessions", json={"agent_id": "echo", "client_id": "A"})
-        r2 = await client.post("/api/sessions", json={"agent_id": "faq", "client_id": "A"})
+        r1 = await client.post(
+            "/api/sessions", json={"agent_id": "echo", "client_id": "A"}, headers=admin_hdr
+        )
+        r2 = await client.post(
+            "/api/sessions", json={"agent_id": "faq", "client_id": "A"}, headers=admin_hdr
+        )
         assert r1.status_code == 201 and r2.status_code == 201
         s1 = r1.json()
         s2 = r2.json()
 
         # 3rd session for client A hits per-client limit (429)
-        r3 = await client.post("/api/sessions", json={"agent_id": "echo", "client_id": "A"})
+        r3 = await client.post(
+            "/api/sessions", json={"agent_id": "echo", "client_id": "A"}, headers=admin_hdr
+        )
         assert r3.status_code == 429
 
         # Client B can take the 3rd global slot, 4th global hits max_concurrent_sessions
-        r4 = await client.post("/api/sessions", json={"agent_id": "interview", "client_id": "B"})
+        r4 = await client.post(
+            "/api/sessions", json={"agent_id": "interview", "client_id": "B"}, headers=admin_hdr
+        )
         assert r4.status_code == 201
-        r5 = await client.post("/api/sessions", json={"agent_id": "echo", "client_id": "C"})
+        r5 = await client.post(
+            "/api/sessions", json={"agent_id": "echo", "client_id": "C"}, headers=admin_hdr
+        )
         assert r5.status_code == 429
 
         # Access control: missing token -> 401; wrong session's token -> 401; valid token -> 200
@@ -257,7 +272,9 @@ async def test_http_session_access_limits_and_admin_key_rotation() -> None:
             headers={"X-Session-Token": s1["session_token"]},
         )
         assert d1.status_code == 200
-        r6 = await client.post("/api/sessions", json={"agent_id": "echo", "client_id": "C"})
+        r6 = await client.post(
+            "/api/sessions", json={"agent_id": "echo", "client_id": "C"}, headers=admin_hdr
+        )
         assert r6.status_code == 201
 
         # Admin key issuance, rotation, and revocation

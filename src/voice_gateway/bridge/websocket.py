@@ -284,7 +284,7 @@ class WebSocketBridge:
     async def handle_websocket(self, websocket: WebSocket) -> None:
         """FastAPI WebSocket handler for `/ws/agent`."""
         auth_header = websocket.headers.get("authorization")
-        bound_agent_id = self._keys.verify_bearer(auth_header)
+        bound_agent_id = await self._keys.verify_bearer_async(auth_header)
         if bound_agent_id is None:
             await websocket.close(code=4401, reason="Invalid or revoked bearer token")
             return
