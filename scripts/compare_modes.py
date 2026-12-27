@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -168,9 +170,16 @@ async def _run_cascade_conversation(
         await worker.queue_frame(EndFrame())
 
     runner_task = asyncio.create_task(runner.run())
-    await asyncio.sleep(0.03)
-    await _feed()
-    await runner_task
+    try:
+        await asyncio.sleep(0.03)
+        await _feed()
+        await runner_task
+    finally:
+        if not runner_task.done():
+            runner_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner_task
+        await agent_session.close("compare_modes_done")
 
     rec = await store.get(session_id)
     turns = [t.to_dict() for t in tracer.completed_turns]
@@ -233,9 +242,16 @@ async def _run_s2s_conversation(
         await worker.queue_frame(EndFrame())
 
     runner_task = asyncio.create_task(runner.run())
-    await asyncio.sleep(0.03)
-    await _feed()
-    await runner_task
+    try:
+        await asyncio.sleep(0.03)
+        await _feed()
+        await runner_task
+    finally:
+        if not runner_task.done():
+            runner_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner_task
+        await agent_session.close("compare_modes_done")
 
     rec = await store.get(session_id)
     turns = [t.to_dict() for t in tracer.completed_turns]
@@ -263,12 +279,21 @@ async def run_comparison(provider_latency_s: float = 0.02) -> dict[str, Any]:
         )
         cascade_turns.extend(c_run.turns)
         s2s_turns.extend(s_run.turns)
-        exact_matches = sum(1 for a, b in zip(c_run.replies, s_run.replies, strict=False) if a == b)
+        if len(c_run.replies) != len(utterances) or len(s_run.replies) != len(utterances):
+            raise AssertionError(
+                f"Turn count mismatch for agent '{agent_id}': expected {len(utterances)}, "
+                f"got cascade={len(c_run.replies)}, s2s={len(s_run.replies)}"
+            )
+        exact_matches = sum(1 for a, b in zip(c_run.replies, s_run.replies, strict=True) if a == b)
         parity_by_agent[agent_id] = {
             "turns": len(utterances),
             "exact_reply_matches": exact_matches,
             "cascade_transcript_entries": c_run.transcript_count,
             "s2s_transcript_entries": s_run.transcript_count,
+            "parity_ok": (
+                exact_matches == len(utterances)
+                and c_run.transcript_count == s_run.transcript_count
+            ),
         }
 
     return {
@@ -287,7 +312,10 @@ async def _amain() -> None:
 
     result = await run_comparison(args.provider_latency_ms / 1000.0)
     print("\n=== Gate 7 Comparison: Same Conversations (FAQ + Interview) ===")
+    parity_failed = False
     for agent_id, stats in result["parity_by_agent"].items():
+        if not stats.get("parity_ok", False):
+            parity_failed = True
         print(
             f"  agent={agent_id:<10} turns={stats['turns']} "
             f"exact_reply_matches={stats['exact_reply_matches']}/{stats['turns']} "
@@ -302,6 +330,13 @@ async def _amain() -> None:
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+
+    if parity_failed:
+        print(
+            "\nParity comparison FAILED: cascade and s2s outputs did not match.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

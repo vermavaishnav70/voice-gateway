@@ -3,14 +3,45 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from pathlib import Path
+from typing import Any
 
 from voice_gateway.tracing.report import (
     format_report,
-    load_jsonl,
     percentile,
+    summarize_by_mode,
     summarize_records,
 )
+
+
+def _load_jsonl_resilient(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line_no, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(
+                    f"WARNING: skipping corrupt JSONL line {line_no} in {path}: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            if not isinstance(parsed, dict):
+                print(
+                    f"WARNING: skipping non-object JSONL line {line_no} in {path} "
+                    f"(got {type(parsed).__name__})",
+                    file=sys.stderr,
+                )
+                continue
+            rows.append(parsed)
+    return rows
 
 
 def main() -> None:
@@ -19,15 +50,39 @@ def main() -> None:
     parser.add_argument("--client", type=Path, default=Path("logs/client_timings.jsonl"))
     args = parser.parse_args()
 
-    turns = load_jsonl(args.turns)
-    print("=== Server-side per-stage latency ===")
+    turns = _load_jsonl_resilient(args.turns)
+    print("=== Server-side per-stage latency (all modes) ===")
     print(format_report(summarize_records(turns)))
 
-    client_rows = load_jsonl(args.client)
+    by_mode = summarize_by_mode(turns)
+    if by_mode:
+        for mode in sorted(by_mode):
+            print(f"\n=== Server-side latency [{mode}] ===")
+            print(format_report(by_mode[mode]))
+
+    client_rows = _load_jsonl_resilient(args.client)
     if client_rows:
         print("\n=== Client-side WebAudio latency ===")
         for metric in ("e2e_ms", "interruption_to_silence_ms"):
-            vals = [float(r["value_ms"]) for r in client_rows if r.get("metric") == metric]
+            vals: list[float] = []
+            for row in client_rows:
+                if row.get("metric") != metric:
+                    continue
+                raw_val = row.get("value_ms")
+                if raw_val is None:
+                    print(
+                        f"WARNING: skipping client timing row missing 'value_ms' "
+                        f"for metric '{metric}'",
+                        file=sys.stderr,
+                    )
+                    continue
+                try:
+                    vals.append(float(raw_val))
+                except (TypeError, ValueError):
+                    print(
+                        f"WARNING: skipping invalid 'value_ms' ({raw_val!r}) for metric '{metric}'",
+                        file=sys.stderr,
+                    )
             if not vals:
                 continue
             print(

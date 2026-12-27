@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import platform
 import resource
@@ -16,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
+from loguru import logger
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -65,6 +67,7 @@ class _FakePlaybackSink(FrameProcessor):
         if self._saw_end and self._saw_tts and self._in_flight_tts == 0:
             if self._speaking:
                 self._speaking = False
+                await self.push_frame(BotStoppedSpeakingFrame(), FrameDirection.UPSTREAM)
                 await self.push_frame(BotStoppedSpeakingFrame(), direction)
             self.turn_done.set()
 
@@ -142,9 +145,16 @@ async def _run_one_session(
         await worker.queue_frame(EndFrame())
 
     runner_task = asyncio.create_task(runner.run())
-    await asyncio.sleep(0.03)
-    await _feed()
-    await runner_task
+    try:
+        await asyncio.sleep(0.03)
+        await _feed()
+        await runner_task
+    finally:
+        if not runner_task.done():
+            runner_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner_task
+        await agent_session.close("load_test_done")
     return [t.to_dict() for t in tracer.completed_turns]
 
 
@@ -198,9 +208,16 @@ async def _run_one_s2s_session(
         await worker.queue_frame(EndFrame())
 
     runner_task = asyncio.create_task(runner.run())
-    await asyncio.sleep(0.03)
-    await _feed()
-    await runner_task
+    try:
+        await asyncio.sleep(0.03)
+        await _feed()
+        await runner_task
+    finally:
+        if not runner_task.done():
+            runner_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await runner_task
+        await agent_session.close("load_test_done")
     return [t.to_dict() for t in tracer.completed_turns]
 
 
@@ -230,9 +247,14 @@ async def run_benchmark(
 
     all_records: list[dict] = []
     errors = 0
-    for item in results:
+    for idx, item in enumerate(results):
         if isinstance(item, Exception):
             errors += 1
+            logger.error(f"Load test session {idx} failed [{voice_mode}]: {item!r}")
+            print(
+                f"ERROR: load test [{voice_mode}] session {idx} failed: {item!r}",
+                file=sys.stderr,
+            )
         else:
             all_records.extend(item)
 
@@ -269,6 +291,7 @@ async def _amain() -> None:
         ("cascade", "s2s") if args.mode == "both" else (args.mode,)
     )
     all_runs: list[dict] = []
+    failed = False
     for mode in modes:
         for n_sessions in (1, 10):
             res = await run_benchmark(
@@ -278,9 +301,12 @@ async def _amain() -> None:
                 voice_mode=mode,
             )
             all_runs.append(res)
+            expected_turns = n_sessions * args.turns
+            if res["errors"] > 0 or res["completed_turns"] < expected_turns:
+                failed = True
             print(
                 f"\n=== Load test [{mode}]: {n_sessions} session(s) x {args.turns} turns "
-                f"(completed={res['completed_turns']}, errors={res['errors']}, "
+                f"(completed={res['completed_turns']}/{expected_turns}, errors={res['errors']}, "
                 f"wall={res['wall_s']}s, cpu={res['cpu_s']}s ({res['cpu_pct']}%), "
                 f"max_rss={res['max_rss_mb']} MB) ==="
             )
@@ -290,6 +316,13 @@ async def _amain() -> None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(all_runs, indent=2), encoding="utf-8")
         print(f"\nSaved JSON report to {args.json_out}")
+
+    if failed:
+        print(
+            "\nLoad test FAILED: one or more runs had errors or incomplete turns.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

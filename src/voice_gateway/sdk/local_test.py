@@ -16,6 +16,7 @@ from voice_gateway.contract.events import (
     SessionEnded,
     SessionStarted,
     Speak,
+    StopSpeaking,
     TranscriptFinal,
     UserInterrupted,
 )
@@ -26,6 +27,7 @@ class TurnResult:
     turn_id: str
     chunks: list[str]
     checkpoint: dict[str, Any] | None
+    stopped: bool = False
 
     @property
     def full_text(self) -> str:
@@ -69,7 +71,13 @@ class LocalTextHarness:
             )
         )
 
-    async def say(self, text: str, *, auto_playback_finished: bool = True) -> TurnResult:
+    async def say(
+        self,
+        text: str,
+        *,
+        auto_playback_finished: bool = True,
+        timeout_s: float = 30.0,
+    ) -> TurnResult:
         if not self._started:
             await self.start()
         turn_id = f"turn-{uuid.uuid4().hex[:10]}"
@@ -84,17 +92,31 @@ class LocalTextHarness:
         )
         chunks: list[str] = []
         checkpoint: dict[str, Any] | None = None
-        async for ev in self._session.events():
-            if isinstance(ev, ErrorEvent):
-                raise RuntimeError(f"Agent error ({ev.code}): {ev.message}")
-            if isinstance(ev, Speak) and ev.turn_id == turn_id:
-                if ev.text:
-                    chunks.append(ev.text)
-                if ev.checkpoint is not None:
-                    checkpoint = ev.checkpoint
-                if ev.final:
+        stopped = False
+
+        async def _collect() -> None:
+            nonlocal checkpoint, stopped
+            async for ev in self._session.events():
+                if isinstance(ev, ErrorEvent):
+                    if ev.turn_id is None or ev.turn_id == turn_id:
+                        raise RuntimeError(f"Agent error ({ev.code}): {ev.message}")
+                    continue
+                if isinstance(ev, StopSpeaking) and ev.turn_id == turn_id:
+                    stopped = True
                     break
-        if auto_playback_finished:
+                if isinstance(ev, Speak) and ev.turn_id == turn_id:
+                    if ev.text:
+                        chunks.append(ev.text)
+                    if ev.checkpoint is not None:
+                        checkpoint = ev.checkpoint
+                    if ev.final:
+                        break
+                if isinstance(ev, SessionEnded):
+                    break
+
+        await asyncio.wait_for(_collect(), timeout=timeout_s)
+
+        if auto_playback_finished and not stopped:
             await self._session.send(
                 PlaybackFinished(
                     agent_id=self._handler.agent_id,
@@ -103,7 +125,7 @@ class LocalTextHarness:
                     turn_id=turn_id,
                 )
             )
-        return TurnResult(turn_id=turn_id, chunks=chunks, checkpoint=checkpoint)
+        return TurnResult(turn_id=turn_id, chunks=chunks, checkpoint=checkpoint, stopped=stopped)
 
     async def interrupt(self, turn_id: str, heard_text: str) -> None:
         await self._session.send(
@@ -137,7 +159,11 @@ async def run_local_cli(handler: AgentHandler) -> None:
     loop = asyncio.get_running_loop()
     try:
         while True:
-            user_input = await loop.run_in_executor(None, input, "you> ")
+            try:
+                user_input = await loop.run_in_executor(None, input, "you> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
             user_input = user_input.strip()
             if not user_input:
                 continue

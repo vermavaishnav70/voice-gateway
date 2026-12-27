@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -13,6 +14,7 @@ from voice_gateway.bridge.base import AgentUnavailable
 from voice_gateway.bridge.handler import AgentHandler, TurnContext
 from voice_gateway.bridge.registry import AgentRegistry
 from voice_gateway.contract.events import (
+    MAX_MESSAGE_LENGTH,
     AgentToGateway,
     ErrorEvent,
     GatewayToAgent,
@@ -26,6 +28,71 @@ from voice_gateway.contract.events import (
     TranscriptPartial,
     UserInterrupted,
 )
+
+_MAX_CANCELLED_TURNS = 256
+
+
+class _BoundedTurnSet:
+    """Bounded FIFO/LRU set of cancelled turn_ids to prevent unbounded memory growth."""
+
+    def __init__(self, maxsize: int = _MAX_CANCELLED_TURNS) -> None:
+        self._maxsize = maxsize
+        self._items: OrderedDict[str, None] = OrderedDict()
+
+    def add(self, turn_id: str) -> None:
+        self._items[turn_id] = None
+        self._items.move_to_end(turn_id)
+        while len(self._items) > self._maxsize:
+            self._items.popitem(last=False)
+
+    def __contains__(self, turn_id: object) -> bool:
+        return turn_id in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+def _is_non_terminal_event(item: AgentToGateway | None) -> bool:
+    return isinstance(item, Speak) and not item.final
+
+
+def _put_nonblocking(
+    queue: asyncio.Queue[AgentToGateway | None],
+    item: AgentToGateway | None,
+) -> bool:
+    """Enqueue without blocking; evicts oldest non-terminal item (or oldest item) when full."""
+    try:
+        queue.put_nowait(item)
+        return False
+    except asyncio.QueueFull:
+        pass
+
+    buffered: list[AgentToGateway | None] = []
+    while True:
+        try:
+            buffered.append(queue.get_nowait())
+        except asyncio.QueueEmpty:
+            break
+
+    if item is None and any(existing is None for existing in buffered):
+        for existing in buffered:
+            queue.put_nowait(existing)
+        return False
+
+    evict_idx: int | None = None
+    for idx, existing in enumerate(buffered):
+        if _is_non_terminal_event(existing):
+            evict_idx = idx
+            break
+    if evict_idx is not None:
+        del buffered[evict_idx]
+    elif buffered:
+        buffered.pop(0)
+
+    for existing in buffered:
+        queue.put_nowait(existing)
+    queue.put_nowait(item)
+    return True
 
 
 class InProcessAgentSession:
@@ -46,8 +113,9 @@ class InProcessAgentSession:
         self._active_turn_id: str | None = None
         self._active_turn_ctx: TurnContext | None = None
         self._active_turn_task: asyncio.Task[None] | None = None
-        self._cancelled_turns: set[str] = set()
+        self._cancelled_turns = _BoundedTurnSet()
         self._closed = False
+        self.dropped_events = 0
 
     @property
     def is_connected(self) -> bool:
@@ -61,14 +129,12 @@ class InProcessAgentSession:
             return
         if isinstance(event, Speak) and event.turn_id in self._cancelled_turns:
             return
-        try:
-            self._out_queue.put_nowait(event)
-        except asyncio.QueueFull:
-            # Bounded queue: drop oldest non-terminal item to preserve backpressure safety
+        if _put_nonblocking(self._out_queue, event):
+            self.dropped_events += 1
             logger.warning(
-                f"InProcessAgentSession({self.session_id}): queue full, applying backpressure"
+                f"InProcessAgentSession({self.session_id}): queue full, evicted oldest "
+                f"event (total dropped={self.dropped_events})"
             )
-            await self._out_queue.put(event)
 
     async def _cancel_active_turn(self, turn_id: str) -> None:
         self._cancelled_turns.add(turn_id)
@@ -86,35 +152,34 @@ class InProcessAgentSession:
 
     async def _run_turn(self, ctx: TurnContext, event: TranscriptFinal) -> None:
         turn_id = event.turn_id
-        emitted_any = False
         try:
-            async for chunk in self._handler.on_turn(ctx, event):
-                if ctx.cancelled.is_set() or turn_id in self._cancelled_turns:
-                    return
-                if ctx.stop_requested:
+            async with contextlib.aclosing(self._handler.on_turn(ctx, event)) as agen:
+                async for chunk in agen:
+                    if ctx.cancelled.is_set() or turn_id in self._cancelled_turns:
+                        return
+                    if ctx.stop_requested:
+                        await self._emit(
+                            StopSpeaking(
+                                agent_id=self.agent_id,
+                                session_id=self.session_id,
+                                seq=self._seq.next(),
+                                turn_id=turn_id,
+                            )
+                        )
+                        return
+                    if not chunk:
+                        continue
+                    # Stream every chunk immediately (zero lookahead delay for TTS!)
                     await self._emit(
-                        StopSpeaking(
+                        Speak(
                             agent_id=self.agent_id,
                             session_id=self.session_id,
                             seq=self._seq.next(),
                             turn_id=turn_id,
+                            text=chunk,
+                            final=False,
                         )
                     )
-                    return
-                if not chunk:
-                    continue
-                # Stream every chunk immediately (zero lookahead delay for TTS!)
-                await self._emit(
-                    Speak(
-                        agent_id=self.agent_id,
-                        session_id=self.session_id,
-                        seq=self._seq.next(),
-                        turn_id=turn_id,
-                        text=chunk,
-                        final=False,
-                    )
-                )
-                emitted_any = True
 
             if ctx.cancelled.is_set() or turn_id in self._cancelled_turns:
                 return
@@ -129,18 +194,19 @@ class InProcessAgentSession:
                 )
                 return
 
-            if emitted_any or ctx.checkpoint is not None:
-                await self._emit(
-                    Speak(
-                        agent_id=self.agent_id,
-                        session_id=self.session_id,
-                        seq=self._seq.next(),
-                        turn_id=turn_id,
-                        text="",
-                        final=True,
-                        checkpoint=ctx.checkpoint,
-                    )
+            # Always emit terminal Speak(final=True) on clean completion so empty-yield
+            # turns terminate immediately instead of triggering 15s timeouts.
+            await self._emit(
+                Speak(
+                    agent_id=self.agent_id,
+                    session_id=self.session_id,
+                    seq=self._seq.next(),
+                    turn_id=turn_id,
+                    text="",
+                    final=True,
+                    checkpoint=ctx.checkpoint,
                 )
+            )
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -151,7 +217,7 @@ class InProcessAgentSession:
                     session_id=self.session_id,
                     seq=self._seq.next(),
                     code="agent_turn_error",
-                    message=str(exc),
+                    message=(str(exc) or exc.__class__.__name__)[:MAX_MESSAGE_LENGTH],
                     retryable=True,
                     turn_id=turn_id,
                 )
@@ -166,10 +232,32 @@ class InProcessAgentSession:
         if self._closed:
             return
         if isinstance(event, SessionStarted):
-            await self._handler.on_session_started(event)
+            try:
+                await self._handler.on_session_started(event)
+            except Exception as exc:
+                logger.exception(f"Agent {self.agent_id} on_session_started failed: {exc}")
+                await self._emit(
+                    ErrorEvent(
+                        agent_id=self.agent_id,
+                        session_id=self.session_id,
+                        seq=self._seq.next(),
+                        code="agent_callback_error",
+                        message=(str(exc) or exc.__class__.__name__)[:MAX_MESSAGE_LENGTH],
+                        retryable=True,
+                    )
+                )
         elif isinstance(event, TranscriptPartial):
-            await self._handler.on_transcript_partial(event)
+            try:
+                await self._handler.on_transcript_partial(event)
+            except Exception as exc:
+                logger.exception(f"Agent {self.agent_id} on_transcript_partial failed: {exc}")
         elif isinstance(event, TranscriptFinal):
+            if event.turn_id in self._cancelled_turns:
+                logger.debug(
+                    f"InProcessAgentSession({self.session_id}): skipping already-cancelled "
+                    f"turn {event.turn_id}"
+                )
+                return
             if self._active_turn_id is not None:
                 await self._cancel_active_turn(self._active_turn_id)
             ctx = TurnContext(
@@ -185,14 +273,25 @@ class InProcessAgentSession:
             )
         elif isinstance(event, UserInterrupted):
             await self._cancel_active_turn(event.turn_id)
-            await self._handler.on_user_interrupted(event)
+            try:
+                await self._handler.on_user_interrupted(event)
+            except Exception as exc:
+                logger.exception(f"Agent {self.agent_id} on_user_interrupted failed: {exc}")
         elif isinstance(event, PlaybackFinished):
-            await self._handler.on_playback_finished(event)
+            try:
+                await self._handler.on_playback_finished(event)
+            except Exception as exc:
+                logger.exception(f"Agent {self.agent_id} on_playback_finished failed: {exc}")
         elif isinstance(event, SessionEnded):
-            if self._active_turn_id is not None:
-                await self._cancel_active_turn(self._active_turn_id)
-            await self._handler.on_session_ended(event)
-            await self.close(event.reason)
+            try:
+                if self._active_turn_id is not None:
+                    await self._cancel_active_turn(self._active_turn_id)
+                try:
+                    await self._handler.on_session_ended(event)
+                except Exception as exc:
+                    logger.exception(f"Agent {self.agent_id} on_session_ended failed: {exc}")
+            finally:
+                await self.close(event.reason)
 
     async def events(self) -> AsyncIterator[AgentToGateway]:
         while True:
@@ -207,10 +306,7 @@ class InProcessAgentSession:
         self._closed = True
         if self._active_turn_id is not None:
             await self._cancel_active_turn(self._active_turn_id)
-        try:
-            self._out_queue.put_nowait(None)
-        except asyncio.QueueFull:
-            await self._out_queue.put(None)
+        _put_nonblocking(self._out_queue, None)
 
 
 class InProcessBridge:
