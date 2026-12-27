@@ -114,12 +114,21 @@ session_queue_maxsize = 64
 [limits]
 max_concurrent_sessions = 10
 max_sessions_per_client = 3
+max_loopback_sessions = 4
+pending_offer_ttl_s = 60.0
 session_token_ttl_s = 3600
 console_session_ttl_s = 604800
 # Transcript retention (text only; raw audio is never stored)
 transcript_ttl_s = 86400
 require_session_token = true
 require_api_key_for_sessions = true
+max_request_body_bytes = 262144
+rate_limit_enabled = true
+rate_limit_window_s = 60.0
+auth_rate_limit_per_ip = 30
+auth_rate_limit_per_email = 10
+keys_rate_limit_per_ip = 30
+sessions_rate_limit_per_ip = 60
 
 [tracing]
 log_dir = "logs"

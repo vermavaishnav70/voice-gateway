@@ -9,18 +9,55 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_ADMIN_API_KEY = "dev-admin-key-change-me"
+DEFAULT_SESSION_SIGNING_SECRET = "dev-session-signing-secret-change-me"
+MIN_PROD_SECRET_LENGTH = 32
+
+
+def is_production_mode() -> bool:
+    """Return True when running in production (PORT set or GATEWAY_ENV=prod|production)."""
+    if os.environ.get("PORT", "").strip():
+        return True
+    env = os.environ.get("GATEWAY_ENV", "").strip().lower()
+    return env in {"prod", "production"}
+
+
+def _parse_optional_bool(value: Any) -> bool | None:
+    if value is None or isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value: {value!r}")
 
 
 class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 7860
+    allow_credentials: bool = True
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://127.0.0.1:7860", "http://localhost:7860"]
     )
+
+    @model_validator(mode="after")
+    def _validate_cors_origins(self) -> ServerConfig:
+        cleaned = [o.strip() for o in self.cors_origins if o.strip()]
+        if self.allow_credentials and "*" in cleaned:
+            raise ValueError(
+                "Wildcard '*' in server.cors_origins is not allowed when "
+                "allow_credentials=True; specify explicit origins instead"
+            )
+        self.cors_origins = cleaned
+        return self
 
 
 class STTProviderSpec(BaseModel):
@@ -37,6 +74,19 @@ class STTProviderSpec(BaseModel):
 class STTConfig(STTProviderSpec):
     fallbacks: list[STTProviderSpec] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _inherit_primary_fields(self) -> STTConfig:
+        inherited: list[STTProviderSpec] = []
+        for fb in self.fallbacks:
+            updates: dict[str, Any] = {}
+            if "languages" not in fb.model_fields_set and self.languages:
+                updates["languages"] = list(self.languages)
+            if "vocabulary" not in fb.model_fields_set and self.vocabulary:
+                updates["vocabulary"] = list(self.vocabulary)
+            inherited.append(fb.model_copy(update=updates) if updates else fb)
+        self.fallbacks = inherited
+        return self
+
 
 class TTSProviderSpec(BaseModel):
     provider: Literal["gemini", "nvidia", "fake"] = "gemini"
@@ -52,6 +102,19 @@ class TTSProviderSpec(BaseModel):
 
 class TTSConfig(TTSProviderSpec):
     fallbacks: list[TTSProviderSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _inherit_primary_fields(self) -> TTSConfig:
+        inherited: list[TTSProviderSpec] = []
+        for fb in self.fallbacks:
+            updates: dict[str, Any] = {}
+            if "language" not in fb.model_fields_set:
+                updates["language"] = self.language
+            if "sample_rate" not in fb.model_fields_set:
+                updates["sample_rate"] = self.sample_rate
+            inherited.append(fb.model_copy(update=updates) if updates else fb)
+        self.fallbacks = inherited
+        return self
 
 
 class TurnTakingConfig(BaseModel):
@@ -122,6 +185,7 @@ class S2SConfig(BaseModel):
 
 class BridgeConfig(BaseModel):
     mode: Literal["inprocess", "websocket", "hybrid"] = "hybrid"
+    register_default_agents: bool = True
     heartbeat_interval_s: float = 10.0
     heartbeat_timeout_s: float = 25.0
     reconnect_wait_s: float = 10.0
@@ -140,11 +204,21 @@ class BridgeConfig(BaseModel):
 class LimitsConfig(BaseModel):
     max_concurrent_sessions: int = 10
     max_sessions_per_client: int = 3
+    max_loopback_sessions: int = 4
+    pending_offer_ttl_s: float = 60.0
     session_token_ttl_s: int = 3600
     console_session_ttl_s: int = 604800
     transcript_ttl_s: int = 86400
     require_session_token: bool = True
     require_api_key_for_sessions: bool = True
+    max_request_body_bytes: int = 262_144
+    rate_limit_enabled: bool = True
+    rate_limit_window_s: float = 60.0
+    auth_rate_limit_per_ip: int = 30
+    auth_rate_limit_per_email: int = 10
+    keys_rate_limit_per_ip: int = 30
+    sessions_rate_limit_per_ip: int = 60
+    client_timings_max_bytes: int = 10 * 1024 * 1024
 
 
 class TracingConfig(BaseModel):
@@ -248,10 +322,10 @@ class Secrets(BaseSettings):
     database_url: str | None = Field(default=None, alias="DATABASE_URL")
     gateway_database_url: str | None = Field(default=None, alias="GATEWAY_DATABASE_URL")
     admin_api_key: SecretStr = Field(
-        default=SecretStr("dev-admin-key-change-me"), alias="GATEWAY_ADMIN_API_KEY"
+        default=SecretStr(DEFAULT_ADMIN_API_KEY), alias="GATEWAY_ADMIN_API_KEY"
     )
     session_signing_secret: SecretStr = Field(
-        default=SecretStr("dev-session-signing-secret-change-me"),
+        default=SecretStr(DEFAULT_SESSION_SIGNING_SECRET),
         alias="GATEWAY_SESSION_SIGNING_SECRET",
     )
     agent_keys_raw: str = Field(default="", alias="GATEWAY_AGENT_KEYS")
@@ -259,6 +333,45 @@ class Secrets(BaseSettings):
     turn_urls_raw: str = Field(default="", alias="GATEWAY_TURN_URLS")
     turn_username: str | None = Field(default=None, alias="GATEWAY_TURN_USERNAME")
     turn_credential: SecretStr | None = Field(default=None, alias="GATEWAY_TURN_CREDENTIAL")
+    require_persistent_store: bool = Field(default=False, alias="GATEWAY_REQUIRE_PERSISTENT_STORE")
+    cookie_secure: bool | None = Field(default=None, alias="GATEWAY_COOKIE_SECURE")
+
+    @field_validator("cookie_secure", mode="before")
+    @classmethod
+    def _validate_cookie_secure(cls, value: Any) -> bool | None:
+        return _parse_optional_bool(value)
+
+    @field_validator("require_persistent_store", mode="before")
+    @classmethod
+    def _validate_require_persistent_store(cls, value: Any) -> bool:
+        parsed = _parse_optional_bool(value)
+        return bool(parsed) if parsed is not None else False
+
+    def validate_for_production(self, *, production: bool | None = None) -> None:
+        """Fail fast in production if admin/signing secrets are defaults or too short."""
+        is_prod = is_production_mode() if production is None else production
+        if not is_prod:
+            return
+        admin_key = self.admin_api_key.get_secret_value()
+        if (
+            admin_key == DEFAULT_ADMIN_API_KEY
+            or admin_key.startswith("dev-")
+            or len(admin_key) < MIN_PROD_SECRET_LENGTH
+        ):
+            raise RuntimeError(
+                "Production startup refused: GATEWAY_ADMIN_API_KEY must be set to a "
+                f"non-default secret of at least {MIN_PROD_SECRET_LENGTH} characters"
+            )
+        signing_secret = self.session_signing_secret.get_secret_value()
+        if (
+            signing_secret == DEFAULT_SESSION_SIGNING_SECRET
+            or signing_secret.startswith("dev-")
+            or len(signing_secret) < MIN_PROD_SECRET_LENGTH
+        ):
+            raise RuntimeError(
+                "Production startup refused: GATEWAY_SESSION_SIGNING_SECRET must be set to a "
+                f"non-default secret of at least {MIN_PROD_SECRET_LENGTH} characters"
+            )
 
     def effective_database_url(self) -> str | None:
         url = (self.gateway_database_url or self.database_url or "").strip()
@@ -316,7 +429,11 @@ class GatewayConfig(BaseModel):
         override = self.agent_policies.get(agent_id)
         if override is None:
             return self.agent_policy
-        return override
+        if not override.model_fields_set:
+            return self.agent_policy
+        base = self.agent_policy.model_dump()
+        override_data = override.model_dump(include=override.model_fields_set)
+        return AgentPolicyConfig.model_validate({**base, **override_data})
 
 
 def load_config(config_path: str | Path | None = None) -> tuple[GatewayConfig, Secrets]:
@@ -343,6 +460,10 @@ def load_config(config_path: str | Path | None = None) -> tuple[GatewayConfig, S
         raw.setdefault("turn_taking", {})["interruption_strategy"] = strategy
     if bridge_mode := os.environ.get("GATEWAY_BRIDGE_MODE"):
         raw.setdefault("bridge", {})["mode"] = bridge_mode
+    if reg_defaults := os.environ.get("GATEWAY_REGISTER_DEFAULT_AGENTS"):
+        parsed_reg = _parse_optional_bool(reg_defaults)
+        if parsed_reg is not None:
+            raw.setdefault("bridge", {})["register_default_agents"] = parsed_reg
     if req_key := os.environ.get("GATEWAY_REQUIRE_SESSION_API_KEY"):
         raw.setdefault("limits", {})["require_api_key_for_sessions"] = req_key.strip().lower() in {
             "1",
@@ -356,6 +477,8 @@ def load_config(config_path: str | Path | None = None) -> tuple[GatewayConfig, S
     if env_port := os.environ.get("PORT"):
         raw.setdefault("server", {})["port"] = int(env_port)
         raw.setdefault("server", {})["host"] = os.environ.get("GATEWAY_HOST", "0.0.0.0")
+    elif env_host := os.environ.get("GATEWAY_HOST"):
+        raw.setdefault("server", {})["host"] = env_host.strip()
 
     # Merge each [agent_policies.<id>] over top-level [agent_policy] defaults
     base_policy = raw.get("agent_policy") or {}

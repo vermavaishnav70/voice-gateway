@@ -59,6 +59,9 @@ class MemorySessionStore:
         return rec.model_copy(deep=True) if rec is not None else None
 
     async def append_transcript(self, session_id: str, entry: TranscriptEntry) -> None:
+        if self._is_expired(session_id):
+            await self.delete(session_id)
+            return
         rec = self._records.get(session_id)
         if rec is None:
             return
@@ -67,6 +70,9 @@ class MemorySessionStore:
         self._touch_expiry(session_id)
 
     async def set_checkpoint(self, session_id: str, checkpoint: dict[str, Any]) -> None:
+        if self._is_expired(session_id):
+            await self.delete(session_id)
+            return
         rec = self._records.get(session_id)
         if rec is None:
             return
@@ -75,8 +81,14 @@ class MemorySessionStore:
         self._touch_expiry(session_id)
 
     async def end(self, session_id: str, reason: str) -> None:
+        if self._is_expired(session_id):
+            await self.delete(session_id)
+            return
         rec = self._records.get(session_id)
         if rec is None:
+            return
+        # Never overwrite an already-ended session's original end_reason.
+        if rec.status == "ended" and rec.end_reason is not None:
             return
         rec.status = "ended"
         rec.end_reason = reason

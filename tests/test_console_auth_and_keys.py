@@ -118,12 +118,14 @@ async def test_multi_user_console_auth_key_isolation_and_restart_persistence() -
         key_id = k_data["key_id"]
         assert raw_key.startswith("vgk_interview_")
         assert k_data["label"] == "prod-panel"
+        assert k_data["scope"] == "session"
 
         # Listing User A's keys never exposes the raw key
         listed = (await client_a.get("/api/keys")).json()["keys"]
         assert len(listed) == 1
         assert "api_key" not in listed[0]
         assert listed[0]["key_id"] == key_id
+        assert listed[0]["scope"] == "session"
 
         # User B signs up in a separate client cookie jar -> strict ownership isolation
         async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client_b:
@@ -213,11 +215,15 @@ async def test_postgres_auth_store_queries_and_schema() -> None:
     """Verify PostgresAuthStore SQL execution paths with an in-memory mock asyncpg pool."""
 
     class UniqueViolationError(Exception):
-        pass
+        constraint_name = "users_email_key"
 
     class _MockConn:
         def __init__(self, state: dict[str, Any]) -> None:
             self.state = state
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
 
         async def execute(self, sql: str, *args: Any) -> str:
             self.state["executed"].append(sql)
@@ -229,21 +235,42 @@ async def test_postgres_auth_store_queries_and_schema() -> None:
                     "label": args[3],
                     "key_prefix": args[4],
                     "key_hash": args[5],
-                    "created_at": args[6],
-                    "revoked_at": args[7],
-                    "revoked": args[8],
+                    "scope": args[6],
+                    "created_at": args[7],
+                    "revoked_at": args[8],
+                    "revoked": args[9],
                 }
                 self.state["keys"][args[0]] = rec
                 return "INSERT 0 1"
             if "UPDATE api_keys" in sql and "WHERE key_id = $2" in sql:
                 key_id = args[1]
                 rec = self.state["keys"].get(key_id)
-                if rec is None or (len(args) == 3 and rec["owner_id"] != args[2]):
+                if rec is None or rec["revoked"] or (len(args) == 3 and rec["owner_id"] != args[2]):
                     return "UPDATE 0"
                 rec["revoked"] = True
                 rec["revoked_at"] = args[0]
                 return "UPDATE 1"
+            if "UPDATE api_keys" in sql and "WHERE agent_id = $2" in sql:
+                agent_id = args[1]
+                count = 0
+                for rec in self.state["keys"].values():
+                    if rec["agent_id"] != agent_id or rec["revoked"]:
+                        continue
+                    if "owner_id IS NULL" in sql and rec["owner_id"] is not None:
+                        continue
+                    if "owner_id = $3" in sql and rec["owner_id"] != args[2]:
+                        continue
+                    rec["revoked"] = True
+                    rec["revoked_at"] = args[0]
+                    count += 1
+                return f"UPDATE {count}"
             return "OK"
+
+        async def fetchval(self, sql: str, *args: Any) -> Any:
+            self.state["executed"].append(sql)
+            if "SELECT 1" in sql:
+                return 1
+            return None
 
         async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
             if "INSERT INTO users" in sql:
@@ -259,10 +286,20 @@ async def test_postgres_auth_store_queries_and_schema() -> None:
                 self.state["users_by_email"][email] = row
                 self.state["users_by_id"][args[0]] = row
                 return row
+            if "UPDATE api_keys" in sql and "RETURNING" in sql:
+                key_id = args[1]
+                rec = self.state["keys"].get(key_id)
+                if rec is None or rec["revoked"] or (len(args) == 3 and rec["owner_id"] != args[2]):
+                    return None
+                rec["revoked"] = True
+                rec["revoked_at"] = args[0]
+                return dict(rec)
             if "FROM users WHERE email" in sql:
                 return self.state["users_by_email"].get(args[0])
             if "FROM users WHERE user_id" in sql:
                 return self.state["users_by_id"].get(args[0])
+            if "FROM api_keys" in sql and "key_id = $1" in sql:
+                return self.state["keys"].get(args[0])
             if "FROM api_keys" in sql and "key_hash = $1" in sql:
                 for row in self.state["keys"].values():
                     if row["key_hash"] == args[0]:

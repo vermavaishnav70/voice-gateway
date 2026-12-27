@@ -15,8 +15,15 @@ COPY --from=ghcr.io/astral-sh/uv:0.9.26 /uv /uvx /bin/
 
 WORKDIR /app
 
-# Install pinned dependencies first for layer caching
+# Create dedicated non-root runtime user
+RUN groupadd --system gateway \
+    && useradd --system --gid gateway --create-home --home-dir /home/gateway gateway
+
+# Install pinned third-party dependencies first so code edits reuse this layer
 COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+# Install the voice-gateway package itself
 COPY src/ src/
 RUN uv sync --frozen --no-dev --no-editable
 
@@ -25,6 +32,10 @@ COPY config/ config/
 COPY web/ web/
 COPY scripts/ scripts/
 
+RUN mkdir -p /app/logs && chown -R gateway:gateway /app
+
+USER gateway
+
 EXPOSE 7860
 
-CMD ["uv", "run", "--no-sync", "python", "scripts/run_gateway.py"]
+CMD ["/app/.venv/bin/python", "scripts/run_gateway.py"]

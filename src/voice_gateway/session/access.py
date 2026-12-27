@@ -19,6 +19,10 @@ class SessionLimitError(Exception):
     """Raised when global or per-client concurrency limits are exceeded."""
 
 
+class SessionConflictError(Exception):
+    """Raised when a session operation conflicts with current session state (HTTP 409)."""
+
+
 @dataclass(frozen=True)
 class SessionTokenClaims:
     session_id: str
@@ -28,7 +32,7 @@ class SessionTokenClaims:
 
 
 class SessionAccessManager:
-    """Issues and verifies HMAC-SHA256 signed session tokens."""
+    """Issues and verifies domain-separated HMAC-SHA256 signed session tokens."""
 
     def __init__(
         self,
@@ -43,9 +47,17 @@ class SessionAccessManager:
         self._ttl_s = ttl_s
         self._clock = clock or time.time
 
+    def _sign(self, body: str) -> str:
+        return hmac.new(
+            self._secret,
+            f"session:{body}".encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+
     def issue(self, *, session_id: str, agent_id: str, client_id: str) -> tuple[str, int]:
         exp = int(self._clock()) + self._ttl_s
         payload = {
+            "scope": "session",
             "sid": session_id,
             "aid": agent_id,
             "cid": client_id,
@@ -54,7 +66,7 @@ class SessionAccessManager:
         body = base64.urlsafe_b64encode(
             json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         ).decode("ascii")
-        sig = hmac.new(self._secret, body.encode("ascii"), hashlib.sha256).hexdigest()
+        sig = self._sign(body)
         return f"{body}.{sig}", exp
 
     def verify(
@@ -66,7 +78,7 @@ class SessionAccessManager:
         if not token or "." not in token:
             raise SessionAccessError("Missing or malformed session token")
         body, sig = token.rsplit(".", 1)
-        expected_sig = hmac.new(self._secret, body.encode("ascii"), hashlib.sha256).hexdigest()
+        expected_sig = self._sign(body)
         if not hmac.compare_digest(sig, expected_sig):
             raise SessionAccessError("Invalid session token signature")
         try:
@@ -74,6 +86,9 @@ class SessionAccessManager:
             data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
         except Exception as exc:
             raise SessionAccessError("Corrupt session token payload") from exc
+
+        if data.get("scope") != "session":
+            raise SessionAccessError("Invalid session token scope")
 
         exp = int(data.get("exp", 0))
         if int(self._clock()) > exp:

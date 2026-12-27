@@ -287,14 +287,17 @@ async def test_http_session_access_limits_and_admin_key_rotation() -> None:
             headers={"X-Admin-Key": "admin-secret"},
         )
         assert issued.status_code == 201
+        assert issued.json()["scope"] == "agent_ws"
         old_key = issued.json()["api_key"]
         km = app.state.gateway.key_manager
         assert km.verify_bearer(f"Bearer {old_key}") == "custom"
+        assert km.verify_bearer(f"Bearer {old_key}", required_scope="agent_ws") == "custom"
 
         rotated = await client.post(
             "/api/admin/keys/custom/rotate",
             headers={"X-Admin-Key": "admin-secret"},
         )
+        assert rotated.json()["scope"] == "agent_ws"
         new_key = rotated.json()["api_key"]
         assert km.verify_bearer(f"Bearer {old_key}") is None
         assert km.verify_bearer(f"Bearer {new_key}") == "custom"
