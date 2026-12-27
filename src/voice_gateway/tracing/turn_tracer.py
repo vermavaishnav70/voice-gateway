@@ -1,15 +1,22 @@
-"""Per-turn latency tracing observer (Gate 1+) and p50/p95/p99 reporting."""
+"""Per-turn latency tracing observer (Gate 1+), bounded LRU dedupe, and async rotating JSONL."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import os
+import queue
+import threading
 import time
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
@@ -32,12 +39,186 @@ from pipecat.processors.frame_processor import FrameDirection
 
 from voice_gateway.providers.failover import ProviderHealthRegistry
 
+DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB
+DEFAULT_BACKUP_COUNT = 3
+DEFAULT_WRITER_QUEUE_SIZE = 2048
+DEFAULT_MAX_COMPLETED_TURNS = 500
+DEFAULT_SEEN_CACHE_SIZE = 4096
+
 
 def _ms_between(start: float | None, end: float | None) -> float | None:
     if start is None or end is None:
         return None
     diff = (end - start) * 1000.0
     return round(max(0.0, diff), 2)
+
+
+class BoundedFrameIdCache:
+    """Bounded LRU frame-id cache that evicts only the oldest ID (never wipes mid-pipeline)."""
+
+    def __init__(self, maxsize: int = DEFAULT_SEEN_CACHE_SIZE) -> None:
+        self._maxsize = max(1, maxsize)
+        self._seen: OrderedDict[int, None] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+    def __contains__(self, fid: int) -> bool:
+        return fid in self._seen
+
+    def add_and_check_seen(self, fid: int) -> bool:
+        """Return True if `fid` was already seen; otherwise record it and evict oldest if full."""
+        if fid in self._seen:
+            self._seen.move_to_end(fid)
+            return True
+        self._seen[fid] = None
+        if len(self._seen) > self._maxsize:
+            self._seen.popitem(last=False)
+        return False
+
+
+class AsyncRotatingJSONLWriter:
+    """Non-blocking background JSONL writer with size-based rotation and 0o600 permissions."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+        backup_count: int = DEFAULT_BACKUP_COUNT,
+        max_queue_size: int = DEFAULT_WRITER_QUEUE_SIZE,
+    ) -> None:
+        self._path = path.resolve()
+        self._max_bytes = max(1024, max_bytes)
+        self._backup_count = max(0, backup_count)
+        self._queue: queue.Queue[str | threading.Event | None] = queue.Queue(
+            maxsize=max(16, max_queue_size)
+        )
+        self._dropped = 0
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"jsonl-writer-{self._path.name}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def dropped_count(self) -> int:
+        return self._dropped
+
+    def enqueue(self, line: str) -> bool:
+        """Queue a single JSONL line without blocking the caller (event-loop safe)."""
+        payload = line if line.endswith("\n") else f"{line}\n"
+        try:
+            self._queue.put_nowait(payload)
+            return True
+        except queue.Full:
+            # Drop the oldest queued line so memory stays bounded and active calls never stall.
+            try:
+                old = self._queue.get_nowait()
+                if isinstance(old, threading.Event):
+                    old.set()
+            except queue.Empty:
+                pass
+            self._dropped += 1
+            if self._dropped == 1 or self._dropped % 100 == 0:
+                logger.warning(
+                    f"JSONL writer queue full for {self._path}; dropped {self._dropped} records"
+                )
+            try:
+                self._queue.put_nowait(payload)
+                return True
+            except queue.Full:
+                return False
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Wait until all previously enqueued lines have been written to disk."""
+        marker = threading.Event()
+        try:
+            self._queue.put(marker, timeout=timeout)
+        except queue.Full:
+            return False
+        return marker.wait(timeout=timeout)
+
+    async def aflush(self, timeout: float = 2.0) -> bool:
+        """Async flush off the event loop."""
+        return await asyncio.to_thread(self.flush, timeout)
+
+    def _rotate_if_needed(self, incoming_bytes: int) -> None:
+        if not self._path.exists():
+            return
+        try:
+            current_size = self._path.stat().st_size
+        except OSError:
+            return
+        if current_size + incoming_bytes <= self._max_bytes:
+            return
+        if self._backup_count <= 0:
+            with contextlib.suppress(OSError):
+                self._path.unlink()
+            return
+
+        for idx in range(self._backup_count, 0, -1):
+            src = self._path if idx == 1 else self._path.with_name(f"{self._path.name}.{idx - 1}")
+            dst = self._path.with_name(f"{self._path.name}.{idx}")
+            if src.exists():
+                try:
+                    os.replace(src, dst)
+                except OSError as exc:
+                    logger.warning(f"Failed rotating {src} -> {dst}: {exc}")
+
+    def _write_line(self, payload: str) -> None:
+        encoded = payload.encode("utf-8")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._rotate_if_needed(len(encoded))
+            fd = os.open(
+                self._path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            try:
+                os.write(fd, encoded)
+            finally:
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                os.chmod(self._path, 0o600)
+        except OSError as exc:
+            logger.error(f"Failed writing JSONL record to {self._path}: {exc}")
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                break
+            if isinstance(item, threading.Event):
+                item.set()
+                continue
+            self._write_line(item)
+
+
+_WRITERS_LOCK = threading.Lock()
+_WRITERS: dict[tuple[Path, int, int], AsyncRotatingJSONLWriter] = {}
+
+
+def get_jsonl_writer(
+    path: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    backup_count: int = DEFAULT_BACKUP_COUNT,
+) -> AsyncRotatingJSONLWriter:
+    """Return a shared non-blocking rotating writer for `path`."""
+    key = (path.resolve(), max(1024, max_bytes), max(0, backup_count))
+    with _WRITERS_LOCK:
+        writer = _WRITERS.get(key)
+        if writer is None:
+            writer = AsyncRotatingJSONLWriter(
+                path,
+                max_bytes=key[1],
+                backup_count=key[2],
+            )
+            _WRITERS[key] = writer
+        return writer
 
 
 @dataclass
@@ -69,7 +250,9 @@ class TurnTiming:
 class TurnTracer(BaseObserver):
     """Observes Pipecat frames to log per-stage latencies for every turn to JSONL.
 
-    Never stores raw audio. Stores transcripts when `log_transcripts=True`.
+    Never stores raw audio. Uses a bounded LRU frame-ID cache, bounded in-memory
+    turn history, and a non-blocking rotating JSONL writer so file I/O never stalls
+    the asyncio event loop.
     """
 
     def __init__(
@@ -81,17 +264,29 @@ class TurnTracer(BaseObserver):
         log_transcripts: bool = True,
         health: ProviderHealthRegistry | None = None,
         clock: Callable[[], float] | None = None,
+        max_completed_turns: int = DEFAULT_MAX_COMPLETED_TURNS,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+        log_backup_count: int = DEFAULT_BACKUP_COUNT,
     ) -> None:
         super().__init__()
         self._session_id = session_id
         self._agent_id = agent_id
         self._output_path = output_path
+        self._writer = (
+            get_jsonl_writer(
+                output_path,
+                max_bytes=max_log_bytes,
+                backup_count=log_backup_count,
+            )
+            if output_path is not None
+            else None
+        )
         self._log_transcripts = log_transcripts
         self._health = health
         self._clock = clock or time.perf_counter
 
-        self.completed_turns: list[TurnTiming] = []
-        self._seen_frames: set[int] = set()
+        self.completed_turns: deque[TurnTiming] = deque(maxlen=max(1, max_completed_turns))
+        self._seen_frames = BoundedFrameIdCache(maxsize=DEFAULT_SEEN_CACHE_SIZE)
         self._turn_seq = 0
         self._last_user_msg_count = 0
         self._reset_current()
@@ -164,26 +359,23 @@ class TurnTracer(BaseObserver):
             ),
         )
         self.completed_turns.append(record)
-        if self._output_path is not None:
-            self._output_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._output_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+        if self._writer is not None:
+            self._writer.enqueue(json.dumps(record.to_dict(), ensure_ascii=False))
         self._reset_current()
 
     async def on_push_frame(self, data: FramePushed) -> None:
         frame = data.frame
-        fid = frame.id
-        if fid in self._seen_frames:
+        if self._seen_frames.add_and_check_seen(frame.id):
             return
-        self._seen_frames.add(fid)
-        if len(self._seen_frames) > 4096:
-            self._seen_frames.clear()
 
         now = self._clock()
 
         if isinstance(frame, EndFrame | CancelFrame):
             if type(data.destination).__name__ == "PipelineSink":
-                self.flush_pending()
+                if self._t_turn_end is not None or self._t_agent_first_chunk is not None:
+                    self._record_and_flush()
+                if self._writer is not None:
+                    await self._writer.aflush()
             return
 
         if isinstance(frame, ErrorFrame) and self._health is not None:
@@ -192,7 +384,14 @@ class TurnTracer(BaseObserver):
                 isinstance(frame.exception, TimeoutError)
                 or "timeout" in (frame.error or "").lower()
             )
-            self._health.record_error(prov_name, is_timeout=is_timeout)
+            is_permanent = bool(
+                frame.fatal or (frame.processor is not None and not frame.processor.is_usable)
+            )
+            self._health.record_error(
+                prov_name,
+                is_timeout=is_timeout,
+                trip_circuit=is_permanent,
+            )
             return
 
         if isinstance(frame, VADUserStartedSpeakingFrame):
@@ -224,6 +423,10 @@ class TurnTracer(BaseObserver):
             elif self._interrupted:
                 self._next_vad_stop = now
         elif isinstance(frame, TranscriptionFrame):
+            if self._health is not None:
+                src_name = getattr(data.source, "name", None)
+                if isinstance(src_name, str) and src_name:
+                    self._health.record_success(src_name)
             if frame.text.strip():
                 if self._t_turn_end is None:
                     self._t_stt_final = now
@@ -265,11 +468,12 @@ class TurnTracer(BaseObserver):
             if isinstance(content, str) and content.strip():
                 self._user_text = content.strip()
         elif isinstance(frame, LLMTextFrame | AggregatedTextFrame):
-            # Ignore TTSTextFrame (subclass of AggregatedTextFrame) and non-agent sources
-            # so ServiceSwitcher/TTS/PipelineSink re-emissions don't duplicate assistant_text.
+            # Ignore TTSTextFrame (subclass of AggregatedTextFrame), slow fillers, and
+            # non-agent sources so ServiceSwitcher/TTS/fillers don't pollute assistant_text.
             if (
                 isinstance(frame, TTSTextFrame)
                 or type(data.source).__name__ != "AgentBridgeProcessor"
+                or (getattr(frame, "metadata", None) or {}).get("vg_filler")
             ):
                 return
             if self._t_turn_end is None:
@@ -279,6 +483,10 @@ class TurnTracer(BaseObserver):
             if frame.text:
                 self._assistant_chunks.append(frame.text)
         elif isinstance(frame, TTSAudioRawFrame):
+            if self._health is not None:
+                src_name = getattr(data.source, "name", None)
+                if isinstance(src_name, str) and src_name:
+                    self._health.record_success(src_name)
             if self._t_agent_first_chunk is not None and self._t_tts_first_audio is None:
                 self._t_tts_first_audio = now
         elif isinstance(frame, BotStartedSpeakingFrame):
@@ -290,11 +498,17 @@ class TurnTracer(BaseObserver):
                 if self._t_interrupted is None:
                     self._t_interrupted = now
         elif isinstance(frame, BotStoppedSpeakingFrame):
+            # Ignore a BotStoppedSpeakingFrame emitted solely by a slow-agent filler
+            # before the real agent turn has produced any chunk.
+            if self._t_agent_first_chunk is None and not self._interrupted:
+                return
             if self._interrupted and self._t_interrupted is not None:
                 self._t_silence_after_interrupt = now
             self._record_and_flush()
 
     def flush_pending(self) -> None:
-        """Flush any in-flight turn when a pipeline finishes without BotStoppedSpeakingFrame."""
+        """Flush any in-flight turn and drain the async writer on teardown."""
         if self._t_turn_end is not None or self._t_agent_first_chunk is not None:
             self._record_and_flush()
+        if self._writer is not None:
+            self._writer.flush()

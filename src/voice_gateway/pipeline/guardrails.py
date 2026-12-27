@@ -3,8 +3,8 @@
 Enforces reusable safety, budget, capability, and output-hygiene policies
 without leaking any domain logic (e.g. interview rubrics) into the gateway:
 - Session turn & wall-clock duration limits
-- Pre-agent noise filtering, spoken exit commands, and profanity/abuse handling
-- Post-agent markdown/URL sanitization, per-turn character budget, and loop breaker
+- Pre-agent noise filtering, negation-safe spoken exit commands, and profanity/abuse handling
+- Post-agent stateful markdown/code-fence/URL sanitization, char budget, and loop breaker
 - Agent capability checks (e.g. `allow_agent_end_session`)
 """
 
@@ -24,34 +24,60 @@ _CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|mailto:)[^)]+\)")
 _BARE_URL_RE = re.compile(r"https?://\S+")
+_URL_TRAILING_PUNCT = ".,!?;:)]}"
 _HEADING_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+")
 _BULLET_RE = re.compile(r"(?m)^\s*(?:[-*+]|\d+\.)\s+")
-_BOLD_ITALIC_RE = re.compile(r"(\*\*|__|\*|_)")
+# Paired markdown bold/italic regexes that leave snake_case identifiers (`user_id`)
+# and math expressions (`2 * 3`) intact.
+_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_BOLD_UNDER_RE = re.compile(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)")
+_ITALIC_STAR_RE = re.compile(r"(?<!\w)\*(?=\S)(.+?)(?<=\S)\*(?!\w)")
+_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_(?=\S)(.+?)(?<=\S)_(?!\w)")
+_STRAY_DOUBLE_EMPH_RE = re.compile(r"(?<!\w)(?:\*\*|__)|(?:\*\*|__)(?!\w)")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,!?;:])")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
-# Word-boundary profanity lexicon (English + common Hinglish/Devanagari abuse)
+# Word-boundary profanity lexicon (English + inflections + common Hinglish/Devanagari abuse)
 DEFAULT_PROFANITY_WORDS: frozenset[str] = frozenset(
     {
         "fuck",
-        "fucking",
+        "fucked",
         "fucker",
+        "fuckers",
+        "fucking",
+        "fucks",
         "motherfucker",
+        "motherfuckers",
+        "motherfucking",
         "shit",
+        "shits",
+        "shitted",
+        "shitting",
+        "shitty",
         "bullshit",
         "bitch",
+        "bitches",
+        "bitching",
+        "bitchy",
         "bastard",
+        "bastards",
         "asshole",
+        "assholes",
         "dickhead",
+        "dickheads",
         "cunt",
+        "cunts",
         "madarchod",
         "bhenchod",
         "behenchod",
         "bhosdike",
         "bhosdi",
         "chutiya",
+        "chutiyas",
         "choot",
         "gandu",
         "harami",
+        "haramis",
         "मादरचोद",
         "बहनचोद",
         "भोसडी",
@@ -61,25 +87,54 @@ DEFAULT_PROFANITY_WORDS: frozenset[str] = frozenset(
     }
 )
 
+# Short static fallback replies that should not trip the loop breaker when repeated naturally.
+_DEFAULT_EXEMPT_LOOP_PHRASES: frozenset[str] = frozenset(
+    {
+        (
+            "i don t know the answer to that from my faq knowledge base please contact "
+            "support example com for help with that question"
+        ),
+        "it sounds like you got cut off go ahead and finish your thought",
+        "sorry that took too long to answer please try again",
+        "sorry i ran into a problem answering that could you repeat",
+    }
+)
+
 
 def normalize_for_match(text: str) -> str:
-    """Lowercase and strip punctuation/symbols while preserving Unicode combining marks."""
+    """NFKC-normalize, lowercase, and strip punctuation/symbols preserving combining marks."""
+    normalized = unicodedata.normalize("NFKC", text).lower()
     cleaned = "".join(
-        " " if unicodedata.category(ch)[0] in ("P", "S", "C") else ch for ch in text.lower()
+        " " if unicodedata.category(ch)[0] in ("P", "S", "C") else ch for ch in normalized
     ).strip()
     return _MULTI_SPACE_RE.sub(" ", cleaned)
 
 
+def _strip_bare_url(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    trailing = ""
+    while raw and raw[-1] in _URL_TRAILING_PUNCT:
+        trailing = raw[-1] + trailing
+        raw = raw[:-1]
+    return trailing
+
+
 def sanitize_spoken_text(text: str) -> str:
-    """Strip markdown, code blocks, and bare URLs so TTS speaks clean prose."""
+    """Strip markdown, code blocks, and bare URLs while preserving identifiers & punctuation."""
     out = _CODE_BLOCK_RE.sub(" ", text)
     out = _MD_LINK_RE.sub(r"\1", out)
-    out = _BARE_URL_RE.sub("", out)
+    out = _BARE_URL_RE.sub(_strip_bare_url, out)
     out = _INLINE_CODE_RE.sub(r"\1", out)
     out = _HEADING_RE.sub("", out)
     out = _BULLET_RE.sub("", out)
-    out = _BOLD_ITALIC_RE.sub("", out)
-    return _MULTI_SPACE_RE.sub(" ", out).strip()
+    out = _BOLD_STAR_RE.sub(r"\1", out)
+    out = _BOLD_UNDER_RE.sub(r"\1", out)
+    out = _ITALIC_STAR_RE.sub(r"\1", out)
+    out = _ITALIC_UNDER_RE.sub(r"\1", out)
+    out = _STRAY_DOUBLE_EMPH_RE.sub("", out)
+    out = _MULTI_SPACE_RE.sub(" ", out).strip()
+    out = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", out)
+    return out
 
 
 def contains_profanity(
@@ -87,13 +142,15 @@ def contains_profanity(
     *,
     extra_words: list[str] | None = None,
 ) -> bool:
-    """Token-level profanity check (avoids substring false positives)."""
+    """Token-level profanity check with NFKC normalization (avoids substring false positives)."""
     norm = normalize_for_match(text)
     if not norm:
         return False
     lexicon = DEFAULT_PROFANITY_WORDS
     if extra_words:
-        lexicon = lexicon | frozenset(w.lower().strip() for w in extra_words if w.strip())
+        lexicon = lexicon | frozenset(
+            normalize_for_match(w) for w in extra_words if normalize_for_match(w)
+        )
     tokens = norm.split()
     return any(tok in lexicon for tok in tokens)
 
@@ -133,9 +190,30 @@ _COMMAND_EXIT_PREFIXES = (
     "just ",
 )
 
+# Normalized negation tokens/bigrams that reverse an exit phrase ("don't end the session").
+_NEGATION_PATTERNS = (
+    " don t ",
+    " dont ",
+    " do not ",
+    " not ",
+    " never ",
+    " didn t ",
+    " didnt ",
+    " did not ",
+    " won t ",
+    " wont ",
+    " will not ",
+    " can t ",
+    " cant ",
+    " cannot ",
+    " shouldn t ",
+    " shouldnt ",
+    " should not ",
+)
+
 
 def is_user_exit_command(text: str, exit_phrases: list[str]) -> bool:
-    """Return True if normalized user text is a short, direct spoken exit command."""
+    """Return True if normalized user text is a short, direct, non-negated spoken exit command."""
     norm = normalize_for_match(text)
     tokens = norm.split()
     if not tokens or len(tokens) > 10:
@@ -147,8 +225,16 @@ def is_user_exit_command(text: str, exit_phrases: list[str]) -> bool:
         return False
     for phrase in exit_phrases:
         p = normalize_for_match(phrase)
-        if p and f" {p} " in padded:
-            return True
+        if not p:
+            continue
+        needle = f" {p} "
+        idx = padded.find(needle)
+        if idx == -1:
+            continue
+        prefix_padded = f"{padded[: idx + 1]}"
+        if any(neg in prefix_padded for neg in _NEGATION_PATTERNS):
+            continue
+        return True
     return False
 
 
@@ -173,16 +259,23 @@ class SessionPolicyGuard:
         policy: AgentPolicyConfig,
         *,
         clock: Callable[[], float] | None = None,
+        exempt_loop_phrases: frozenset[str] | None = None,
+        min_loop_words: int = 4,
     ) -> None:
         self._policy = policy
         self._clock = clock or time.monotonic
         self._started_at = self._clock()
         self._turn_count = 0
         self._profanity_strikes = 0
+        self._exempt_loop_phrases = (
+            exempt_loop_phrases if exempt_loop_phrases is not None else _DEFAULT_EXEMPT_LOOP_PHRASES
+        )
+        self._min_loop_words = max(1, min_loop_words)
 
         # Per-turn output tracking
         self._turn_char_counts: dict[str, int] = {}
         self._turn_reply_parts: dict[str, list[str]] = {}
+        self._turn_in_code_fence: dict[str, bool] = {}
         self._last_reply_norm: str | None = None
         self._duplicate_streak: int = 0
 
@@ -198,8 +291,50 @@ class SessionPolicyGuard:
     def profanity_strikes(self) -> int:
         return self._profanity_strikes
 
+    def remaining_duration_s(self) -> float | None:
+        """Seconds remaining before `max_session_duration_s` expires, or None if disabled."""
+        limit = self._policy.max_session_duration_s
+        if limit <= 0:
+            return None
+        elapsed = self._clock() - self._started_at
+        return max(0.0, limit - elapsed)
+
     def can_agent_end_session(self) -> bool:
         return self._policy.allow_agent_end_session
+
+    def clear_turn(self, turn_id: str) -> None:
+        """Release per-turn tracking state on interrupt, timeout, error, or overwrite."""
+        self._turn_char_counts.pop(turn_id, None)
+        self._turn_reply_parts.pop(turn_id, None)
+        self._turn_in_code_fence.pop(turn_id, None)
+
+    def _strip_code_fences_stateful(self, turn_id: str, text: str) -> str:
+        """Strip ```` ```...``` ```` code fences even when opening/closing fences span chunks."""
+        in_fence = self._turn_in_code_fence.get(turn_id, False)
+        if not in_fence and "```" not in text:
+            return text
+
+        kept: list[str] = []
+        pos = 0
+        while True:
+            idx = text.find("```", pos)
+            if idx == -1:
+                if not in_fence:
+                    kept.append(text[pos:])
+                break
+            if not in_fence:
+                kept.append(text[pos:idx])
+                in_fence = True
+            else:
+                in_fence = False
+            pos = idx + 3
+
+        if in_fence:
+            self._turn_in_code_fence[turn_id] = True
+        else:
+            self._turn_in_code_fence.pop(turn_id, None)
+
+        return " ".join(part for part in kept if part)
 
     def check_user_input(self, text: str) -> InputVerdict:
         """Evaluate user text BEFORE forwarding `transcript.final` to the agent."""
@@ -269,7 +404,11 @@ class SessionPolicyGuard:
 
     def filter_agent_chunk(self, turn_id: str, text: str) -> OutputVerdict:
         """Sanitize and enforce per-turn character cap on an agent `speak` chunk."""
-        out = sanitize_spoken_text(text) if self._policy.strip_markdown else text
+        if self._policy.strip_markdown:
+            unfenced = self._strip_code_fences_stateful(turn_id, text)
+            out = sanitize_spoken_text(unfenced)
+        else:
+            out = text
         if not out:
             return OutputVerdict(text="", truncated=False)
 
@@ -293,8 +432,15 @@ class SessionPolicyGuard:
         """Finalize turn output; returns True if the duplicate-reply loop breaker tripped."""
         parts = self._turn_reply_parts.pop(turn_id, [])
         self._turn_char_counts.pop(turn_id, None)
+        self._turn_in_code_fence.pop(turn_id, None)
         full_norm = normalize_for_match(" ".join(parts))
         if not full_norm:
+            return False
+
+        # Avoid false trips on known static fallback prompts or very short acknowledgments.
+        if full_norm in self._exempt_loop_phrases or len(full_norm.split()) < self._min_loop_words:
+            self._last_reply_norm = None
+            self._duplicate_streak = 0
             return False
 
         limit = self._policy.max_consecutive_duplicate_replies

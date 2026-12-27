@@ -65,7 +65,7 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client:
-        h = (await client.get("/api/health")).json()
+        h = (await client.get("/api/health", headers=admin_hdr)).json()
         assert h["turn_configured"] is True
         assert h["voice_modes"]["default"] == "cascade"
         assert set(h["voice_modes"]["available"]) == {"cascade", "s2s"}
@@ -87,7 +87,7 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
         assert r_s2s.json()["voice_mode"] == "s2s"
 
         # Metrics endpoint includes latency_by_mode
-        m = (await client.get("/api/metrics")).json()
+        m = (await client.get("/api/metrics", headers=admin_hdr)).json()
         assert "latency_by_mode" in m
 
     # When allow_s2s=False, requesting s2s returns 403
