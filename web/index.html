@@ -4,16 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Voice Gateway — WebRTC Client</title>
-    <link rel="stylesheet" href="/static/styles.css" />
-    <!-- Lightweight vanilla React 18 (no bundler required) -->
-    <script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
-    <script
-      crossorigin
-      src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"
-    ></script>
+    <link rel="stylesheet" href="/static/styles.css?v=2" />
+    <!-- Vendored React 18.3.1 UMD production builds (zero CDN dependency, strict CSP) -->
+    <script src="/static/vendor/react.production.min.js" defer></script>
+    <script src="/static/vendor/react-dom.production.min.js" defer></script>
+    <script src="/static/app.js?v=2" defer></script>
   </head>
   <body>
+    <noscript>
+      <div class="noscript-banner" role="alert">
+        JavaScript is required to run the Voice Gateway WebRTC console. Please enable JavaScript and reload.
+      </div>
+    </noscript>
     <div id="root"></div>
-    <script src="/static/app.js"></script>
   </body>
 </html>

@@ -4,142 +4,54 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Voice Gateway — Bare WebRTC Audio Loopback</title>
-    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/styles.css?v=2" />
+    <script src="/static/loopback.js?v=2" defer></script>
   </head>
   <body>
-    <div class="container">
-      <div class="header">
-        <h1>Bare WebRTC Audio Loopback (Gate 1)</h1>
-        <a href="/">← Back to Voice Client</a>
+    <noscript>
+      <div class="noscript-banner" role="alert">
+        JavaScript is required to run the WebRTC audio loopback test. Please enable JavaScript and reload.
       </div>
-      <div class="card">
-        <p style="margin-top: 0; color: var(--muted)">
-          Streams microphone audio over WebRTC to the gateway and directly back to your speakers
-          without STT, TTS, or any agent. Use headphones first, then speakers to check echo cancellation.
-        </p>
-        <div class="controls">
-          <button id="startBtn">Start Loopback</button>
-          <button id="stopBtn" class="danger" disabled>Stop</button>
-          <span id="status" class="badge">IDLE</span>
+    </noscript>
+    <div class="app">
+      <header class="rail">
+        <div class="brand">
+          <h1 class="brand-name">Voice Gateway</h1>
+          <span class="brand-sub">Audio loopback</span>
         </div>
-        <audio id="remoteAudio" autoplay playsinline></audio>
-      </div>
+        <div class="rail-right rail-right-end">
+          <a class="rail-link" href="/">← Back to console</a>
+          <span class="badge" aria-live="polite">
+            <span id="statusDot" class="dot"></span>
+            <span id="status">Idle</span>
+          </span>
+        </div>
+      </header>
+
+      <main class="keys-stage loopback-stage">
+        <section class="keys-card" aria-label="WebRTC audio loopback controls">
+          <div class="keys-head">
+            <h2>Bare WebRTC Audio Loopback (Gate 1)</h2>
+          </div>
+          <p class="keys-sub">
+            Streams microphone audio over WebRTC to the gateway and directly back to your speakers
+            without STT, TTS, or any agent. Use headphones first, then speakers to check echo cancellation.
+          </p>
+
+          <div id="authPrompt" class="auth-prompt hidden" role="status">
+            <span id="authPromptText">Sign in to the console before starting an audio loopback session.</span>
+            <a class="rail-link auth-prompt-link" href="/">Sign in at console →</a>
+          </div>
+
+          <div class="loopback-controls">
+            <button id="startBtn" type="button" class="btn-accent">Start loopback</button>
+            <button id="stopBtn" type="button" class="btn-danger" disabled>Stop</button>
+          </div>
+
+          <div id="errorBanner" class="error-banner hidden" role="alert"></div>
+          <audio id="remoteAudio" autoplay playsinline></audio>
+        </section>
+      </main>
     </div>
-    <script>
-      let pc = null;
-      let stream = null;
-      const startBtn = document.getElementById("startBtn");
-      const stopBtn = document.getElementById("stopBtn");
-      const statusEl = document.getElementById("status");
-      const audioEl = document.getElementById("remoteAudio");
-
-      async function start() {
-        statusEl.textContent = "CONNECTING...";
-        startBtn.disabled = true;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          });
-          let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
-          try {
-            const iceRes = await fetch("/api/ice-servers");
-            if (iceRes.ok) {
-              const iceData = await iceRes.json();
-              if (Array.isArray(iceData.ice_servers) && iceData.ice_servers.length > 0) {
-                iceServers = iceData.ice_servers;
-              }
-            }
-          } catch (_) {}
-          pc = new RTCPeerConnection({ iceServers });
-          let pcId = null;
-          let offerSent = false;
-          const pendingCandidates = [];
-
-          async function flushTrickle() {
-            if (!pcId || pendingCandidates.length === 0) return;
-            const batch = pendingCandidates.splice(0, pendingCandidates.length);
-            try {
-              await fetch("/api/loopback/offer", {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ pc_id: pcId, candidates: batch }),
-              });
-            } catch (_) {}
-          }
-
-          pc.onicecandidate = (ev) => {
-            if (!ev.candidate || !ev.candidate.candidate || !offerSent) return;
-            pendingCandidates.push({
-              candidate: ev.candidate.candidate,
-              sdp_mid: ev.candidate.sdpMid || "0",
-              sdp_mline_index: ev.candidate.sdpMLineIndex ?? 0,
-            });
-            flushTrickle();
-          };
-
-          const updateState = () => {
-            const cState = pc.connectionState;
-            const iState = pc.iceConnectionState;
-            if (cState === "connected" || iState === "connected" || iState === "completed") {
-              statusEl.textContent = "CONNECTED";
-              stopBtn.disabled = false;
-            } else if (cState === "failed" || iState === "failed") {
-              statusEl.textContent = "ERROR: ICE FAILED";
-              startBtn.disabled = false;
-              stopBtn.disabled = true;
-            }
-          };
-          pc.onconnectionstatechange = updateState;
-          pc.oniceconnectionstatechange = updateState;
-
-          stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-          pc.ontrack = (ev) => {
-            audioEl.srcObject = ev.streams[0] || new MediaStream([ev.track]);
-            audioEl.play().catch(() => {});
-          };
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          await new Promise((r) => {
-            if (pc.iceGatheringState === "complete") return r();
-            const t = setTimeout(r, 2500);
-            pc.onicegatheringstatechange = () => {
-              if (pc.iceGatheringState === "complete") {
-                clearTimeout(t);
-                r();
-              }
-            };
-          });
-          offerSent = true;
-          const res = await fetch("/api/loopback/offer", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type }),
-          });
-          if (!res.ok) throw new Error("Loopback offer failed: " + res.status);
-          const ans = await res.json();
-          pcId = ans.pc_id || null;
-          await pc.setRemoteDescription(new RTCSessionDescription({ sdp: ans.sdp, type: ans.type }));
-          await flushTrickle();
-          stopBtn.disabled = false;
-          updateState();
-        } catch (err) {
-          statusEl.textContent = "ERROR: " + err.message;
-          startBtn.disabled = false;
-        }
-      }
-
-      function stop() {
-        if (pc) pc.close();
-        if (stream) stream.getTracks().forEach((t) => t.stop());
-        pc = null;
-        stream = null;
-        statusEl.textContent = "IDLE";
-        startBtn.disabled = false;
-        stopBtn.disabled = true;
-      }
-
-      startBtn.onclick = start;
-      stopBtn.onclick = stop;
-    </script>
   </body>
 </html>
