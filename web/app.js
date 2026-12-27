@@ -465,6 +465,7 @@
       setLastE2EMs(null);
       setLastInterruptMs(null);
 
+      setAuthMode("login");
       setAuthEmail("");
       setAuthPassword("");
       setAuthError(authErrorMessage || "");
