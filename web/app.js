@@ -223,6 +223,26 @@
     const [revealedKey, setRevealedKey] = useState(null);
     const [copied, setCopied] = useState(false);
 
+    // Admin Agent Bridge Keys (agent_ws) state — kept in React memory only (never localStorage)
+    const [adminKeyInput, setAdminKeyInput] = useState("");
+    const [adminKey, setAdminKey] = useState("");
+    const [adminUnlocked, setAdminUnlocked] = useState(false);
+    const [adminKeys, setAdminKeys] = useState([]);
+    const [adminLoading, setAdminLoading] = useState(false);
+    const [adminError, setAdminError] = useState("");
+    const [adminNewAgent, setAdminNewAgent] = useState("interview");
+    const [adminNewLabel, setAdminNewLabel] = useState("");
+    const [adminCreatingKey, setAdminCreatingKey] = useState(false);
+    const [adminMutatingId, setAdminMutatingId] = useState(null);
+    const [adminConfirmAction, setAdminConfirmAction] = useState(null); // { rowKey, agentId, action: "rotate"|"revoke" }
+    const [adminRevealedKey, setAdminRevealedKey] = useState(null);
+    const [adminCopied, setAdminCopied] = useState(false);
+
+    // Quickstart snippets state
+    const [quickstartOpen, setQuickstartOpen] = useState(true);
+    const [copiedSnippetId, setCopiedSnippetId] = useState(null);
+    const [snippetCopyError, setSnippetCopyError] = useState("");
+
     const [agents, setAgents] = useState([]);
     const [health, setHealth] = useState(null);
     const [selectedAgent, setSelectedAgent] = useState("echo");
@@ -250,6 +270,8 @@
     const disconnectDebounceRef = useRef(null);
     const sessionEndTimerRef = useRef(null);
     const copyTimerRef = useRef(null);
+    const adminCopyTimerRef = useRef(null);
+    const snippetCopyTimerRef = useRef(null);
     const connectAttemptRef = useRef(0);
     const connectAbortRef = useRef(null);
     const transcriptRef = useRef(null);
@@ -381,12 +403,37 @@
       }
     }
 
+    function clearAdminState(errorMessage) {
+      if (adminCopyTimerRef.current !== null) {
+        clearTimeout(adminCopyTimerRef.current);
+        adminCopyTimerRef.current = null;
+      }
+      setAdminKeyInput("");
+      setAdminKey("");
+      setAdminUnlocked(false);
+      setAdminKeys([]);
+      setAdminLoading(false);
+      setAdminError(errorMessage || "");
+      setAdminNewAgent("interview");
+      setAdminNewLabel("");
+      setAdminCreatingKey(false);
+      setAdminMutatingId(null);
+      setAdminConfirmAction(null);
+      setAdminRevealedKey(null);
+      setAdminCopied(false);
+    }
+
     function resetAllUserState(authErrorMessage) {
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
       }
+      if (snippetCopyTimerRef.current !== null) {
+        clearTimeout(snippetCopyTimerRef.current);
+        snippetCopyTimerRef.current = null;
+      }
       clearClientId();
+      clearAdminState("");
 
       userRef.current = null;
       setUser(null);
@@ -401,6 +448,8 @@
       setConfirmAction(null);
       setRevealedKey(null);
       setCopied(false);
+      setCopiedSnippetId(null);
+      setSnippetCopyError("");
 
       setAgents([]);
       setHealth(null);
@@ -624,6 +673,185 @@
       }
     }
 
+    async function fetchAdminKeys(keyToUse) {
+      const secret = (keyToUse !== undefined ? keyToUse : adminKey).trim();
+      if (!secret) {
+        setAdminError("Admin key is required");
+        return false;
+      }
+      setAdminLoading(true);
+      setAdminError("");
+      try {
+        const res = await apiFetch("/api/admin/keys", {
+          skipAuthReset: true,
+          headers: { "X-Admin-Key": secret },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          clearAdminState(formatApiError(data, "Invalid X-Admin-Key"));
+          return false;
+        }
+        if (!res.ok) {
+          throw new Error(formatApiError(data, res.statusText || "Could not load admin keys"));
+        }
+        const rawList = Array.isArray(data.keys) ? data.keys : [];
+        // Keep agent_ws keys (or untyped legacy admin keys) in the Agent Bridge Keys table.
+        const bridgeKeys = rawList.filter((k) => !k.scope || k.scope === "agent_ws");
+        setAdminKey(secret);
+        setAdminKeyInput("");
+        setAdminUnlocked(true);
+        setAdminKeys(bridgeKeys);
+        setAdminConfirmAction(null);
+        return true;
+      } catch (err) {
+        setAdminError(err && err.message ? err.message : String(err));
+        return false;
+      } finally {
+        setAdminLoading(false);
+      }
+    }
+
+    async function handleUnlockAdmin(ev) {
+      ev.preventDefault();
+      if (adminLoading) return;
+      await fetchAdminKeys(adminKeyInput);
+    }
+
+    async function handleCreateAdminKey(ev) {
+      ev.preventDefault();
+      if (adminCreatingKey || !adminUnlocked || !adminKey) return;
+      const agentId = adminNewAgent.trim();
+      if (!agentId) {
+        setAdminError("Agent ID is required");
+        return;
+      }
+      setAdminCreatingKey(true);
+      setAdminError("");
+      setAdminCopied(false);
+      setAdminConfirmAction(null);
+      try {
+        const res = await apiFetch("/api/admin/keys", {
+          method: "POST",
+          skipAuthReset: true,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Admin-Key": adminKey,
+          },
+          body: JSON.stringify({ agent_id: agentId, label: adminNewLabel.trim() }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          clearAdminState(formatApiError(data, "Admin key rejected. Please unlock again."));
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(formatApiError(data, "Could not issue agent bridge key"));
+        }
+        setAdminRevealedKey(Object.assign({ scope: "agent_ws" }, data));
+        setAdminNewLabel("");
+        await fetchAdminKeys(adminKey);
+      } catch (err) {
+        setAdminError(err && err.message ? err.message : String(err));
+      } finally {
+        setAdminCreatingKey(false);
+      }
+    }
+
+    async function executeRotateAdminKey(rowKey, agentId) {
+      if (adminMutatingId || !adminUnlocked || !adminKey) return;
+      setAdminMutatingId(rowKey);
+      setAdminError("");
+      setAdminCopied(false);
+      try {
+        const res = await apiFetch(
+          "/api/admin/keys/" + encodeURIComponent(agentId) + "/rotate",
+          {
+            method: "POST",
+            skipAuthReset: true,
+            headers: { "X-Admin-Key": adminKey },
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          clearAdminState(formatApiError(data, "Admin key rejected. Please unlock again."));
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(formatApiError(data, "Could not rotate agent bridge key"));
+        }
+        setAdminConfirmAction(null);
+        setAdminRevealedKey(Object.assign({ scope: "agent_ws" }, data));
+        await fetchAdminKeys(adminKey);
+      } catch (err) {
+        setAdminError(err && err.message ? err.message : String(err));
+      } finally {
+        setAdminMutatingId(null);
+      }
+    }
+
+    async function executeRevokeAdminKey(rowKey, agentId) {
+      if (adminMutatingId || !adminUnlocked || !adminKey) return;
+      setAdminMutatingId(rowKey);
+      setAdminError("");
+      try {
+        const res = await apiFetch("/api/admin/keys/" + encodeURIComponent(agentId), {
+          method: "DELETE",
+          skipAuthReset: true,
+          headers: { "X-Admin-Key": adminKey },
+        });
+        if (res.status === 401 || res.status === 403) {
+          const data = await res.json().catch(() => ({}));
+          clearAdminState(formatApiError(data, "Admin key rejected. Please unlock again."));
+          return;
+        }
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(formatApiError(data, "Could not revoke agent bridge key"));
+        }
+        setAdminConfirmAction(null);
+        setAdminRevealedKey((prev) => (prev && prev.agent_id === agentId ? null : prev));
+        await fetchAdminKeys(adminKey);
+      } catch (err) {
+        setAdminError(err && err.message ? err.message : String(err));
+      } finally {
+        setAdminMutatingId(null);
+      }
+    }
+
+    async function copyAdminRevealedKey() {
+      if (!adminRevealedKey || !adminRevealedKey.api_key) return;
+      try {
+        await navigator.clipboard.writeText(adminRevealedKey.api_key);
+        setAdminCopied(true);
+        if (adminCopyTimerRef.current !== null) {
+          clearTimeout(adminCopyTimerRef.current);
+        }
+        adminCopyTimerRef.current = setTimeout(() => {
+          adminCopyTimerRef.current = null;
+          setAdminCopied(false);
+        }, 2000);
+      } catch (_) {
+        setAdminError("Clipboard copy blocked by browser; please select and copy manually.");
+      }
+    }
+
+    async function copySnippet(snippetId, text) {
+      setSnippetCopyError("");
+      try {
+        await navigator.clipboard.writeText(text);
+        setCopiedSnippetId(snippetId);
+        if (snippetCopyTimerRef.current !== null) {
+          clearTimeout(snippetCopyTimerRef.current);
+        }
+        snippetCopyTimerRef.current = setTimeout(() => {
+          snippetCopyTimerRef.current = null;
+          setCopiedSnippetId(null);
+        }, 2000);
+      } catch (_) {
+        setSnippetCopyError("Clipboard copy blocked by browser; please select and copy manually.");
+      }
+    }
+
     useEffect(() => {
       refreshAuth();
     }, []);
@@ -708,6 +936,7 @@
         refreshKeys();
       } else {
         setConfirmAction(null);
+        setAdminConfirmAction(null);
       }
     }, [user, activeTab]);
 
@@ -724,6 +953,14 @@
         if (copyTimerRef.current !== null) {
           clearTimeout(copyTimerRef.current);
           copyTimerRef.current = null;
+        }
+        if (adminCopyTimerRef.current !== null) {
+          clearTimeout(adminCopyTimerRef.current);
+          adminCopyTimerRef.current = null;
+        }
+        if (snippetCopyTimerRef.current !== null) {
+          clearTimeout(snippetCopyTimerRef.current);
+          snippetCopyTimerRef.current = null;
         }
         teardownMediaAndFireDelete({ keepalive: true });
       };
@@ -1360,6 +1597,57 @@
     const s2sAvailable = !health || Boolean(health?.voice_modes?.available?.includes("s2s"));
     const displayError = errorMsg || pollError;
 
+    const gatewayOrigin =
+      typeof window !== "undefined" && window.location && window.location.origin
+        ? window.location.origin
+        : "https://your-gateway.example";
+    const gatewayWsUrl =
+      typeof window !== "undefined" && window.location && window.location.host
+        ? (window.location.protocol === "https:" ? "wss://" : "ws://") +
+          window.location.host +
+          "/ws/agent"
+        : "wss://your-gateway.example/ws/agent";
+    const quickstartSessionAgent = (newKeyAgent || "interview").trim() || "interview";
+    const quickstartBridgeAgent = (adminNewAgent || "interview").trim() || "interview";
+
+    const curlSessionSnippet =
+      "curl -X POST " +
+      gatewayOrigin +
+      "/api/sessions \\\n" +
+      '  -H "Authorization: Bearer <SESSION_API_KEY>" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      "  -d '" +
+      JSON.stringify({
+        agent_id: quickstartSessionAgent,
+        voice_mode: "cascade",
+        client_id: "my-app",
+      }) +
+      "'";
+
+    const runAgentSnippet =
+      "uv run python scripts/run_agent.py " +
+      quickstartBridgeAgent +
+      " \\\n" +
+      "  --gateway-url " +
+      gatewayWsUrl +
+      " \\\n" +
+      "  --key <AGENT_WS_API_KEY>";
+
+    const pythonSdkSnippet =
+      "import asyncio\n" +
+      "from voice_gateway.agents import InterviewPanelAgent\n" +
+      "from voice_gateway.sdk import AgentClient\n\n" +
+      "async def main() -> None:\n" +
+      "    client = AgentClient(\n" +
+      '        gateway_url="' +
+      gatewayWsUrl +
+      '",\n' +
+      '        api_key="<AGENT_WS_API_KEY>",\n' +
+      "        handler=InterviewPanelAgent(),\n" +
+      "    )\n" +
+      "    await client.run_forever()\n\n" +
+      "asyncio.run(main())";
+
     if (authLoading) {
       return h(
         "div",
@@ -1875,6 +2163,465 @@
                       )
                     )
                   )
+            ),
+            h(
+              "section",
+              { className: "keys-card", "aria-label": "Agent Bridge Keys (Admin)" },
+              h(
+                "div",
+                { className: "keys-head" },
+                h(
+                  "div",
+                  { className: "keys-head-title" },
+                  h("h2", null, "Agent Bridge Keys (Admin)"),
+                  h("span", { className: "status-pill scope-agent-ws" }, "agent_ws")
+                ),
+                adminUnlocked &&
+                  h(
+                    "div",
+                    { className: "keys-head-actions" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "btn-sm",
+                        disabled: adminLoading,
+                        "aria-busy": adminLoading,
+                        onClick: () => fetchAdminKeys(adminKey),
+                      },
+                      adminLoading ? "Refreshing..." : "Refresh"
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "btn-sm danger",
+                        disabled: adminLoading || adminCreatingKey || adminMutatingId !== null,
+                        onClick: () => clearAdminState(""),
+                      },
+                      "Lock"
+                    )
+                  )
+              ),
+              h(
+                "p",
+                { className: "keys-sub" },
+                "Admin keys use scope 'agent_ws' and authenticate backend WebSocket agents on /ws/agent (as well as POST /api/sessions). Your X-Admin-Key is held in memory only and cleared when you lock or sign out."
+              ),
+              !adminUnlocked
+                ? [
+                    h(
+                      "form",
+                      {
+                        key: "admin-unlock-form",
+                        className: "admin-unlock-form",
+                        onSubmit: handleUnlockAdmin,
+                      },
+                      h(
+                        "div",
+                        { className: "auth-field" },
+                        h("label", { htmlFor: "admin-key-input" }, "X-Admin-Key"),
+                        h("input", {
+                          id: "admin-key-input",
+                          type: "password",
+                          required: true,
+                          autoComplete: "off",
+                          placeholder: "Enter gateway admin key",
+                          value: adminKeyInput,
+                          disabled: adminLoading,
+                          onChange: (e) => setAdminKeyInput(e.target.value),
+                        })
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "submit",
+                          className: "btn-accent",
+                          disabled: adminLoading,
+                          "aria-busy": adminLoading,
+                        },
+                        adminLoading ? "Unlocking..." : "Unlock admin keys"
+                      )
+                    ),
+                    adminError &&
+                      h(
+                        "div",
+                        { key: "admin-lock-err", className: "error-banner", role: "alert" },
+                        adminError
+                      ),
+                  ]
+                : [
+                    h(
+                      "form",
+                      {
+                        key: "admin-create-form",
+                        className: "keys-form",
+                        onSubmit: handleCreateAdminKey,
+                      },
+                      h(
+                        "div",
+                        { className: "auth-field" },
+                        h("label", { htmlFor: "admin-key-agent" }, "Agent ID"),
+                        h("input", {
+                          id: "admin-key-agent",
+                          list: "known-agents",
+                          required: true,
+                          maxLength: 64,
+                          placeholder: "interview",
+                          value: adminNewAgent,
+                          disabled: adminCreatingKey,
+                          onChange: (e) => setAdminNewAgent(e.target.value),
+                        })
+                      ),
+                      h(
+                        "div",
+                        { className: "auth-field" },
+                        h("label", { htmlFor: "admin-key-label" }, "Label (optional)"),
+                        h("input", {
+                          id: "admin-key-label",
+                          maxLength: 80,
+                          placeholder: "e.g. prod-interview-ws",
+                          value: adminNewLabel,
+                          disabled: adminCreatingKey,
+                          onChange: (e) => setAdminNewLabel(e.target.value),
+                        })
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "submit",
+                          className: "btn-accent",
+                          disabled: adminCreatingKey,
+                          "aria-busy": adminCreatingKey,
+                        },
+                        adminCreatingKey ? "Issuing..." : "Issue agent_ws key"
+                      )
+                    ),
+                    adminError &&
+                      h(
+                        "div",
+                        { key: "admin-unlocked-err", className: "error-banner", role: "alert" },
+                        adminError
+                      ),
+                    adminRevealedKey &&
+                      h(
+                        "div",
+                        {
+                          key: "admin-secret-banner",
+                          className: "secret-banner",
+                          role: "status",
+                        },
+                        h(
+                          "div",
+                          { className: "secret-banner-head" },
+                          h(
+                            "div",
+                            { className: "secret-meta" },
+                            h(
+                              "strong",
+                              null,
+                              "New agent_ws key for " +
+                                adminRevealedKey.agent_id +
+                                " — copy now (shown once)"
+                            ),
+                            h(
+                              "span",
+                              { className: scopeClassName(adminRevealedKey.scope || "agent_ws") },
+                              scopeLabel(adminRevealedKey.scope || "agent_ws")
+                            )
+                          ),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              className: "link-btn",
+                              onClick: () => setAdminRevealedKey(null),
+                            },
+                            "Dismiss"
+                          )
+                        ),
+                        h(
+                          "div",
+                          { className: "secret-row" },
+                          h("code", { className: "secret-code" }, adminRevealedKey.api_key),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              className: "btn-accent",
+                              onClick: copyAdminRevealedKey,
+                            },
+                            adminCopied ? "Copied!" : "Copy key"
+                          )
+                        ),
+                        h(
+                          "p",
+                          { className: "keys-sub" },
+                          "Use header Authorization: Bearer <key> on /ws/agent (and POST /api/sessions)."
+                        )
+                      ),
+                    h("hr", { key: "admin-divider", className: "admin-divider" }),
+                    adminKeys.length === 0
+                      ? h(
+                          "p",
+                          { key: "admin-empty", className: "empty" },
+                          adminLoading
+                            ? "Loading agent bridge keys..."
+                            : "No agent_ws keys yet. Issue one above to connect a backend agent over /ws/agent."
+                        )
+                      : h(
+                          "div",
+                          { key: "admin-table-wrap", className: "keys-table-wrap" },
+                          h(
+                            "table",
+                            { className: "keys-table" },
+                            h(
+                              "thead",
+                              null,
+                              h(
+                                "tr",
+                                null,
+                                h("th", null, "Agent"),
+                                h("th", null, "Scope"),
+                                h("th", null, "Label"),
+                                h("th", null, "Key prefix"),
+                                h("th", null, "Created"),
+                                h("th", null, "Status"),
+                                h("th", null, "Actions")
+                              )
+                            ),
+                            h(
+                              "tbody",
+                              null,
+                              adminKeys.map((k) => {
+                                const rowKey = k.key_id || k.agent_id;
+                                const isConfirming =
+                                  adminConfirmAction && adminConfirmAction.rowKey === rowKey;
+                                const isMutating = adminMutatingId === rowKey;
+                                const anyMutating = adminMutatingId !== null;
+                                return h(
+                                  "tr",
+                                  { key: rowKey },
+                                  h("td", { className: "mono-cell" }, k.agent_id),
+                                  h(
+                                    "td",
+                                    null,
+                                    h(
+                                      "span",
+                                      { className: scopeClassName(k.scope || "agent_ws") },
+                                      scopeLabel(k.scope || "agent_ws")
+                                    )
+                                  ),
+                                  h("td", null, k.label || "—"),
+                                  h("td", { className: "mono-cell" }, k.key_prefix || k.key_id),
+                                  h(
+                                    "td",
+                                    { className: "mono-cell" },
+                                    k.created_at ? new Date(k.created_at).toLocaleString() : "—"
+                                  ),
+                                  h(
+                                    "td",
+                                    null,
+                                    h(
+                                      "span",
+                                      {
+                                        className:
+                                          "status-pill " + (k.revoked ? "revoked" : "active"),
+                                      },
+                                      k.revoked ? "Revoked" : "Active"
+                                    )
+                                  ),
+                                  h(
+                                    "td",
+                                    null,
+                                    isConfirming
+                                      ? h(
+                                          "div",
+                                          { className: "key-actions" },
+                                          h(
+                                            "span",
+                                            { className: "confirm-label" },
+                                            adminConfirmAction.action === "revoke"
+                                              ? "Confirm revoke?"
+                                              : "Confirm rotate?"
+                                          ),
+                                          h(
+                                            "button",
+                                            {
+                                              type: "button",
+                                              className:
+                                                "btn-sm " +
+                                                (adminConfirmAction.action === "revoke"
+                                                  ? "danger btn-confirm-danger"
+                                                  : "btn-confirm"),
+                                              disabled: isMutating,
+                                              "aria-busy": isMutating,
+                                              onClick: () =>
+                                                adminConfirmAction.action === "revoke"
+                                                  ? executeRevokeAdminKey(rowKey, k.agent_id)
+                                                  : executeRotateAdminKey(rowKey, k.agent_id),
+                                            },
+                                            isMutating
+                                              ? adminConfirmAction.action === "revoke"
+                                                ? "Revoking..."
+                                                : "Rotating..."
+                                              : "Confirm"
+                                          ),
+                                          h(
+                                            "button",
+                                            {
+                                              type: "button",
+                                              className: "btn-sm",
+                                              disabled: isMutating,
+                                              onClick: () => setAdminConfirmAction(null),
+                                            },
+                                            "Cancel"
+                                          )
+                                        )
+                                      : h(
+                                          "div",
+                                          { className: "key-actions" },
+                                          h(
+                                            "button",
+                                            {
+                                              type: "button",
+                                              className: "btn-sm",
+                                              disabled: k.revoked || anyMutating,
+                                              onClick: () =>
+                                                setAdminConfirmAction({
+                                                  rowKey,
+                                                  agentId: k.agent_id,
+                                                  action: "rotate",
+                                                }),
+                                            },
+                                            "Rotate"
+                                          ),
+                                          h(
+                                            "button",
+                                            {
+                                              type: "button",
+                                              className: "btn-sm danger",
+                                              disabled: k.revoked || anyMutating,
+                                              onClick: () =>
+                                                setAdminConfirmAction({
+                                                  rowKey,
+                                                  agentId: k.agent_id,
+                                                  action: "revoke",
+                                                }),
+                                            },
+                                            "Revoke"
+                                          )
+                                        )
+                                  )
+                                );
+                              })
+                            )
+                          )
+                        ),
+                  ]
+            ),
+            h(
+              "section",
+              { className: "keys-card", "aria-label": "API Quickstart snippets" },
+              h(
+                "div",
+                { className: "keys-head" },
+                h("h2", null, "Quickstart"),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "btn-sm",
+                    "aria-expanded": quickstartOpen,
+                    onClick: () => setQuickstartOpen((prev) => !prev),
+                  },
+                  quickstartOpen ? "Hide snippets" : "Show snippets"
+                )
+              ),
+              h(
+                "p",
+                { className: "keys-sub" },
+                "Copy-paste examples for creating voice sessions with a session key and connecting remote agents with an admin agent_ws key."
+              ),
+              snippetCopyError &&
+                h("div", { className: "error-banner", role: "alert" }, snippetCopyError),
+              quickstartOpen &&
+                h(
+                  "div",
+                  { className: "quickstart-grid" },
+                  h(
+                    "div",
+                    { className: "snippet-card" },
+                    h(
+                      "div",
+                      { className: "snippet-head" },
+                      h(
+                        "div",
+                        { className: "snippet-title-wrap" },
+                        h("h3", { className: "snippet-title" }, "Create session (curl)"),
+                        h("span", { className: "status-pill scope-session" }, "session")
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "btn-sm",
+                          onClick: () => copySnippet("curl-session", curlSessionSnippet),
+                        },
+                        copiedSnippetId === "curl-session" ? "Copied!" : "Copy"
+                      )
+                    ),
+                    h("pre", { className: "code-block" }, h("code", null, curlSessionSnippet))
+                  ),
+                  h(
+                    "div",
+                    { className: "snippet-card" },
+                    h(
+                      "div",
+                      { className: "snippet-head" },
+                      h(
+                        "div",
+                        { className: "snippet-title-wrap" },
+                        h("h3", { className: "snippet-title" }, "Connect agent CLI (run_agent.py)"),
+                        h("span", { className: "status-pill scope-agent-ws" }, "agent_ws")
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "btn-sm",
+                          onClick: () => copySnippet("cli-agent", runAgentSnippet),
+                        },
+                        copiedSnippetId === "cli-agent" ? "Copied!" : "Copy"
+                      )
+                    ),
+                    h("pre", { className: "code-block" }, h("code", null, runAgentSnippet))
+                  ),
+                  h(
+                    "div",
+                    { className: "snippet-card" },
+                    h(
+                      "div",
+                      { className: "snippet-head" },
+                      h(
+                        "div",
+                        { className: "snippet-title-wrap" },
+                        h("h3", { className: "snippet-title" }, "Python SDK (AgentClient)"),
+                        h("span", { className: "status-pill scope-agent-ws" }, "agent_ws")
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "btn-sm",
+                          onClick: () => copySnippet("sdk-agent", pythonSdkSnippet),
+                        },
+                        copiedSnippetId === "sdk-agent" ? "Copied!" : "Copy"
+                      )
+                    ),
+                    h("pre", { className: "code-block" }, h("code", null, pythonSdkSnippet))
+                  )
+                )
             )
           )
         : h(
