@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from loguru import logger
+
 from voice_gateway.bridge.handler import AgentHandler
 
 
@@ -12,9 +14,16 @@ class AgentRegistry:
         self._handlers: dict[str, AgentHandler] = {}
 
     def register(self, handler: AgentHandler) -> None:
-        agent_id = handler.agent_id
-        if not agent_id:
-            raise ValueError("AgentHandler must define a non-empty class attribute `agent_id`")
+        agent_id = getattr(handler, "agent_id", "")
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise ValueError(
+                "AgentHandler must define a non-empty, non-blank class attribute `agent_id`"
+            )
+        if agent_id in self._handlers:
+            logger.warning(
+                f"AgentRegistry: overwriting existing handler for agent_id='{agent_id}' "
+                f"({type(self._handlers[agent_id]).__name__} -> {type(handler).__name__})"
+            )
         self._handlers[agent_id] = handler
 
     def unregister(self, agent_id: str) -> None:

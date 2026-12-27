@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
+
+from loguru import logger
 
 from voice_gateway.bridge.base import AgentSession, AgentUnavailable
 from voice_gateway.bridge.inprocess import InProcessBridge
 from voice_gateway.bridge.websocket import WebSocketBridge
+
+VALID_BRIDGE_MODES: frozenset[str] = frozenset({"hybrid", "websocket", "inprocess"})
+BridgeMode = Literal["hybrid", "websocket", "inprocess"]
 
 
 class HybridBridge:
@@ -17,11 +22,19 @@ class HybridBridge:
         *,
         ws_bridge: WebSocketBridge,
         inprocess_bridge: InProcessBridge,
-        mode: str = "hybrid",
+        mode: BridgeMode | str = "hybrid",
     ) -> None:
+        if mode not in VALID_BRIDGE_MODES:
+            raise ValueError(
+                f"Invalid bridge mode: {mode!r}. Expected one of {sorted(VALID_BRIDGE_MODES)}"
+            )
         self._ws = ws_bridge
         self._inproc = inprocess_bridge
-        self._mode = mode
+        self._mode: str = mode
+
+    @property
+    def mode(self) -> str:
+        return self._mode
 
     def has_agent(self, agent_id: str) -> bool:
         if self._mode == "websocket":
@@ -35,9 +48,14 @@ class HybridBridge:
             return self._ws.list_agents()
         if self._mode == "inprocess":
             return self._inproc.list_agents()
-        ws_agents = self._ws.list_agents()
+        inproc_all = self._inproc.list_agents()
+        inproc_ids = {a["agent_id"] for a in inproc_all}
+        ws_agents = [
+            {**a, "has_inprocess_fallback": a["agent_id"] in inproc_ids}
+            for a in self._ws.list_agents()
+        ]
         ws_ids = {a["agent_id"] for a in ws_agents}
-        inproc_agents = [a for a in self._inproc.list_agents() if a["agent_id"] not in ws_ids]
+        inproc_agents = [a for a in inproc_all if a["agent_id"] not in ws_ids]
         return ws_agents + inproc_agents
 
     async def open_session(
@@ -50,13 +68,21 @@ class HybridBridge:
         checkpoint: dict[str, Any] | None = None,
     ) -> AgentSession:
         if self._mode in ("websocket", "hybrid") and self._ws.has_agent(agent_id):
-            return await self._ws.open_session(
-                agent_id=agent_id,
-                session_id=session_id,
-                resumed=resumed,
-                agent_config=agent_config,
-                checkpoint=checkpoint,
-            )
+            try:
+                return await self._ws.open_session(
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    resumed=resumed,
+                    agent_config=agent_config,
+                    checkpoint=checkpoint,
+                )
+            except AgentUnavailable as exc:
+                if self._mode == "websocket" or not self._inproc.has_agent(agent_id):
+                    raise
+                logger.warning(
+                    f"WebSocket agent '{agent_id}' became unavailable during open_session ({exc}); "
+                    "falling back to in-process handler"
+                )
         if self._mode in ("inprocess", "hybrid") and self._inproc.has_agent(agent_id):
             return await self._inproc.open_session(
                 agent_id=agent_id,
