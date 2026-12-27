@@ -6,35 +6,41 @@ the realtime model calls an `ask_agent` tool for each user turn, the gateway for
 turn to the agent as `transcript.final`, collects the agent's `speak` chunks, applies the same
 Layer 1 guardrails and returns the text, which the realtime model then speaks.
 
-What is identical to the cascade: agent contract, session store, transcript, Layer 1 input
-and output policy, interruption events (`user.interrupted` with heard text),
-`playback.finished`, session end rules, per-turn latency log (tagged `voice_mode="s2s"`).
-
-What differs (documented trade-offs, see README Gate 7): the realtime model, not the gateway,
-decides turn ends and speaks the reply, so spoken wording is not guaranteed to match the
-agent text byte for byte, and the extra tool round trip adds latency.
+Hardening additions:
+- `ContextWindowCompressionParams(enabled=True)` in `build_live_service()` so long calls
+  don't hit Gemini Live's ~15-min context limit.
+- Full disconnect/reconnect wait + apology/goodbye handling in `AgentTurnRelay` mirroring
+  cascade mode, plus guarded `session.send()` / `session.close()`.
+- Immediate grace-timer arming whenever `pending_end_reason` is set (even if Gemini emits
+  no audio or `SessionEnded` arrives between turns) and proactive `max_session_duration_s`.
+- Bounded LRU frame-id cache, bounded `completed_turns`, async rotating JSONL writer,
+  `ProviderHealthRegistry` error recording on `S2STurnTracer`, and `ProcessorUnusablePolicy.END`
+  with `on_pipeline_error` handling.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
+    EndWorkerFrame,
+    ErrorFrame,
     Frame,
     InterruptionFrame,
     OutputTransportMessageUrgentFrame,
@@ -45,7 +51,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -54,7 +60,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.transports.base_transport import BaseTransport
 
-from voice_gateway.bridge.base import AgentSession
+from voice_gateway.bridge.base import AgentSession, AgentUnavailable
 from voice_gateway.config import AgentPolicyConfig, BridgeConfig, GatewayConfig, S2SConfig, Secrets
 from voice_gateway.contract.events import (
     ErrorEvent,
@@ -66,11 +72,29 @@ from voice_gateway.contract.events import (
     TranscriptFinal,
     UserInterrupted,
 )
+from voice_gateway.pipeline.agent_processor import sanitize_caption_payload
+from voice_gateway.pipeline.builder import (
+    DEFAULT_IDLE_TIMEOUT_SECS,
+    _push_terminal_error_captions,
+    create_vad_analyzer,
+    install_safe_datachannel_guard,
+    make_datachannel_backpressure_checker,
+)
 from voice_gateway.pipeline.guardrails import SessionPolicyGuard
 from voice_gateway.pipeline.heard_text import HeardTextTap
+from voice_gateway.providers.failover import ProviderHealthRegistry
 from voice_gateway.session.models import TranscriptEntry
 from voice_gateway.session.store import SessionStore
-from voice_gateway.tracing.turn_tracer import TurnTiming, _ms_between
+from voice_gateway.tracing.turn_tracer import (
+    DEFAULT_BACKUP_COUNT,
+    DEFAULT_MAX_COMPLETED_TURNS,
+    DEFAULT_MAX_LOG_BYTES,
+    DEFAULT_SEEN_CACHE_SIZE,
+    BoundedFrameIdCache,
+    TurnTiming,
+    _ms_between,
+    get_jsonl_writer,
+)
 
 _TURN_TIMEOUT_TEXT = "Sorry, that took too long to answer. Please try again."
 _AGENT_ERROR_TEXT = "Sorry, I ran into a problem answering that. Could you repeat?"
@@ -106,16 +130,30 @@ class S2STurnTracer(BaseObserver):
         agent_id: str,
         output_path: Path | None = None,
         log_transcripts: bool = True,
+        health: ProviderHealthRegistry | None = None,
         clock: Callable[[], float] | None = None,
+        max_completed_turns: int = DEFAULT_MAX_COMPLETED_TURNS,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+        log_backup_count: int = DEFAULT_BACKUP_COUNT,
     ) -> None:
         super().__init__()
         self._session_id = session_id
         self._agent_id = agent_id
         self._output_path = output_path
+        self._writer = (
+            get_jsonl_writer(
+                output_path,
+                max_bytes=max_log_bytes,
+                backup_count=log_backup_count,
+            )
+            if output_path is not None
+            else None
+        )
         self._log_transcripts = log_transcripts
+        self._health = health
         self._clock = clock or time.perf_counter
-        self.completed_turns: list[TurnTiming] = []
-        self._seen: set[int] = set()
+        self.completed_turns: deque[TurnTiming] = deque(maxlen=max(1, max_completed_turns))
+        self._seen = BoundedFrameIdCache(maxsize=DEFAULT_SEEN_CACHE_SIZE)
         self._seq = 0
         self._reset()
 
@@ -135,7 +173,7 @@ class S2STurnTracer(BaseObserver):
     def on_tool_start(self, turn_id: str, user_text: str) -> None:
         # A new tool call before the previous turn finished playing closes the old one first.
         if self._t_tool_end is not None:
-            self.flush_pending()
+            self._record_and_flush()
         self._turn_id = turn_id
         self._user_text = user_text
         self._t_tool_start = self._clock()
@@ -150,25 +188,46 @@ class S2STurnTracer(BaseObserver):
     # --- observer ----------------------------------------------------------------------
     async def on_push_frame(self, data: FramePushed) -> None:
         frame = data.frame
-        if frame.id in self._seen:
+        if self._seen.add_and_check_seen(frame.id):
             return
-        self._seen.add(frame.id)
-        if len(self._seen) > 4096:
-            self._seen.clear()
         now = self._clock()
 
         if isinstance(frame, EndFrame | CancelFrame):
             if type(data.destination).__name__ == "PipelineSink":
-                self.flush_pending()
-        elif isinstance(frame, VADUserStartedSpeakingFrame):
+                self._record_and_flush()
+                if self._writer is not None:
+                    await self._writer.aflush()
+            return
+
+        if isinstance(frame, ErrorFrame) and self._health is not None:
+            prov_name = frame.processor.name if frame.processor else "unknown"
+            is_timeout = (
+                isinstance(frame.exception, TimeoutError)
+                or "timeout" in (frame.error or "").lower()
+            )
+            is_permanent = bool(
+                frame.fatal or (frame.processor is not None and not frame.processor.is_usable)
+            )
+            self._health.record_error(
+                prov_name,
+                is_timeout=is_timeout,
+                trip_circuit=is_permanent,
+            )
+            return
+
+        if isinstance(frame, VADUserStartedSpeakingFrame):
             if self._interrupted and self._t_tool_start is not None:
-                self.flush_pending()
+                self._record_and_flush()
             if self._t_tool_end is None:
                 self._t_vad_stop = None
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             if self._t_tool_end is None:
                 self._t_vad_stop = now
         elif isinstance(frame, TTSAudioRawFrame):
+            if self._health is not None:
+                src_name = getattr(data.source, "name", None)
+                if isinstance(src_name, str) and src_name:
+                    self._health.record_success(src_name)
             if self._t_tool_end is not None and self._t_first_audio is None:
                 self._t_first_audio = now
         elif isinstance(frame, InterruptionFrame):
@@ -178,9 +237,9 @@ class S2STurnTracer(BaseObserver):
         elif isinstance(frame, BotStoppedSpeakingFrame):
             if self._interrupted and self._t_interrupted is not None:
                 self._t_silence = now
-            self.flush_pending()
+            self._record_and_flush()
 
-    def flush_pending(self) -> None:
+    def _record_and_flush(self) -> None:
         if self._t_tool_start is None:
             return
         self._seq += 1
@@ -201,18 +260,18 @@ class S2STurnTracer(BaseObserver):
             voice_mode="s2s",
         )
         self.completed_turns.append(record)
-        if self._output_path is not None:
-            self._output_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._output_path.open("a", encoding="utf-8") as f:
-                import json
-
-                f.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+        if self._writer is not None:
+            self._writer.enqueue(json.dumps(record.to_dict(), ensure_ascii=False))
         self._reset()
+
+    def flush_pending(self) -> None:
+        """Flush any in-flight turn and drain the async writer on teardown."""
+        self._record_and_flush()
+        if self._writer is not None:
+            self._writer.flush()
 
 
 def _utc_iso() -> str:
-    from datetime import UTC, datetime
-
     return datetime.now(UTC).isoformat()
 
 
@@ -233,6 +292,7 @@ class AgentTurnRelay:
         tracer: S2STurnTracer | None = None,
         tool_timeout_s: float | None = None,
         on_caption: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_pending_end: Callable[[str], None] | None = None,
     ) -> None:
         self._session = session
         self._store = store
@@ -241,12 +301,14 @@ class AgentTurnRelay:
         self._guard = SessionPolicyGuard(policy or AgentPolicyConfig())
         self._tracer = tracer
         self._on_caption = on_caption
+        self._on_pending_end = on_pending_end
         self._timeout_s = (
             tool_timeout_s if tool_timeout_s is not None else bridge_config.turn_timeout_s
         )
         self._seq = SequenceGenerator(start=1)
         self._queues: dict[str, asyncio.Queue[Speak | ErrorEvent | None]] = {}
         self._reader: asyncio.Task[None] | None = None
+        self._idle_disconnect_task: asyncio.Task[None] | None = None
         self._stopping = False
         self._active_turn_id: str | None = None
         self._active_reply: str = ""
@@ -261,11 +323,48 @@ class AgentTurnRelay:
     def guard(self) -> SessionPolicyGuard:
         return self._guard
 
+    def set_on_pending_end(self, callback: Callable[[str], None] | None) -> None:
+        self._on_pending_end = callback
+        if callback is not None and self.pending_end_reason is not None:
+            callback(self.pending_end_reason)
+
+    def _set_pending_end(self, reason: str) -> None:
+        if self.pending_end_reason is None:
+            self.pending_end_reason = reason
+        if self._on_pending_end is not None:
+            self._on_pending_end(self.pending_end_reason)
+
     def start(self) -> None:
         if self._reader is None:
             self._reader = asyncio.create_task(
                 self._read_events(), name=f"s2s-agent-reader-{self._session.session_id}"
             )
+
+    async def _handle_idle_disconnect(self) -> None:
+        """Handle agent disconnect occurring between turns (mirroring cascade mode)."""
+        try:
+            reconnected = await self._session.wait_reconnected(self._cfg.reconnect_wait_s)
+            if self._stopping or self.pending_end_reason is not None:
+                return
+            if reconnected:
+                logger.info(
+                    f"S2S agent {self._session.agent_id} reconnected for {self._session.session_id}"
+                )
+                await self._emit_caption({"type": "status", "status": "agent_reconnected"})
+                return
+            logger.error(
+                f"S2S agent {self._session.agent_id} failed to reconnect within "
+                f"{self._cfg.reconnect_wait_s}s; ending {self._session.session_id}"
+            )
+            await self._emit_caption(
+                {"type": "caption.system", "text": self._cfg.disconnect_goodbye_text}
+            )
+            self._set_pending_end("agent_disconnected")
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._idle_disconnect_task is asyncio.current_task():
+                self._idle_disconnect_task = None
 
     async def _read_events(self) -> None:
         try:
@@ -283,23 +382,94 @@ class AgentTurnRelay:
                     if q is not None:
                         q.put_nowait(None)
                 elif isinstance(event, ErrorEvent):
-                    if event.turn_id and event.turn_id in self._queues:
-                        self._queues[event.turn_id].put_nowait(event)
-                    elif event.code == "agent_disconnected":
+                    if event.code == "agent_disconnected":
                         logger.warning(f"S2S agent disconnected for {self._session.session_id}")
+                        # Wake ALL pending turn queues immediately (turn_id is often None).
+                        if self._queues:
+                            for q in list(self._queues.values()):
+                                q.put_nowait(event)
+                        elif (
+                            self._idle_disconnect_task is None or self._idle_disconnect_task.done()
+                        ):
+                            self._idle_disconnect_task = asyncio.create_task(
+                                self._handle_idle_disconnect(),
+                                name=f"s2s-reconnect-{self._session.session_id}",
+                            )
+                    elif event.turn_id and event.turn_id in self._queues:
+                        self._queues[event.turn_id].put_nowait(event)
+                    else:
+                        logger.warning(f"S2S agent error ({event.code}): {event.message}")
                 elif isinstance(event, SessionEnded):
                     if self._guard.can_agent_end_session():
-                        self.pending_end_reason = event.reason or "agent_ended"
-                    break
+                        self._set_pending_end(event.reason or "agent_ended")
+                        break
+                    logger.warning(
+                        f"S2S blocked session.ended from agent={self._session.agent_id} "
+                        "(allow_agent_end_session=False)"
+                    )
         except asyncio.CancelledError:
             return
         except Exception as exc:
             logger.exception(f"S2S agent reader crashed for {self._session.session_id}: {exc}")
+            if not self._stopping:
+                fatal_err = ErrorEvent(
+                    agent_id=self._session.agent_id,
+                    session_id=self._session.session_id,
+                    seq=0,
+                    code="agent_reader_error",
+                    message=str(exc),
+                    retryable=False,
+                )
+                for q in list(self._queues.values()):
+                    q.put_nowait(fatal_err)
+                self._set_pending_end("agent_reader_error")
 
     async def _emit_caption(self, payload: dict[str, Any]) -> None:
         if self._on_caption is not None:
             with contextlib.suppress(Exception):
-                await self._on_caption(payload)
+                await self._on_caption(sanitize_caption_payload(payload))
+
+    async def _handle_mid_turn_disconnect(self, turn_id: str) -> RelayResult:
+        """Mirror cascade disconnect/reconnect/apology/goodbye rules during an active turn."""
+        self._queues.pop(turn_id, None)
+        self._guard.clear_turn(turn_id)
+        self._heard_tap.clear_turn(turn_id)
+        self._active_turn_id = None
+        self._reply_finished = False
+
+        await self._emit_caption(
+            {"type": "caption.system", "text": self._cfg.disconnect_apology_text}
+        )
+        reconnected = await self._session.wait_reconnected(self._cfg.reconnect_wait_s)
+        if reconnected:
+            logger.info(
+                f"S2S agent {self._session.agent_id} reconnected mid-turn for "
+                f"{self._session.session_id}"
+            )
+            await self._emit_caption({"type": "status", "status": "agent_reconnected"})
+            if self._tracer is not None:
+                self._tracer.on_tool_end(self._cfg.disconnect_apology_text)
+            return RelayResult(
+                reply=self._cfg.disconnect_apology_text,
+                action="reply",
+                turn_id=turn_id,
+            )
+
+        logger.error(
+            f"S2S agent {self._session.agent_id} failed to reconnect within "
+            f"{self._cfg.reconnect_wait_s}s; ending {self._session.session_id}"
+        )
+        goodbye = self._cfg.disconnect_goodbye_text
+        await self._emit_caption({"type": "caption.system", "text": goodbye})
+        self._set_pending_end("agent_disconnected")
+        if self._tracer is not None:
+            self._tracer.on_tool_end(goodbye)
+        return RelayResult(
+            reply=goodbye,
+            action="end",
+            end_reason="agent_disconnected",
+            turn_id=turn_id,
+        )
 
     async def ask(self, user_text: str) -> RelayResult:
         """Forward one user turn to the agent and return the guarded reply text."""
@@ -318,11 +488,19 @@ class AgentTurnRelay:
                 await self._emit_caption({"type": "caption.system", "text": warn_text})
             return RelayResult(reply=warn_text, action="reply")
         if verdict.action == "end_session":
-            self.pending_end_reason = verdict.reason
             goodbye = verdict.speak_text or ""
             if goodbye:
                 await self._emit_caption({"type": "caption.system", "text": goodbye})
+            self._set_pending_end(verdict.reason)
             return RelayResult(reply=goodbye, action="end", end_reason=verdict.reason)
+
+        # Clean up any prior unfinished active turn before overwriting
+        if self._active_turn_id is not None and not self._reply_finished:
+            prev_tid = self._active_turn_id
+            self._queues.pop(prev_tid, None)
+            self._guard.clear_turn(prev_tid)
+            self._heard_tap.clear_turn(prev_tid)
+            await self._send_interrupted(prev_tid, heard="")
 
         turn_id = f"turn-{uuid.uuid4().hex[:10]}"
         self._active_turn_id = turn_id
@@ -339,15 +517,21 @@ class AgentTurnRelay:
         await self._emit_caption(
             {"type": "caption.user", "turn_id": turn_id, "text": text, "final": True}
         )
-        await self._session.send(
-            TranscriptFinal(
-                agent_id=self._session.agent_id,
-                session_id=self._session.session_id,
-                seq=self._seq.next(),
-                turn_id=turn_id,
-                text=text,
+        try:
+            await self._session.send(
+                TranscriptFinal(
+                    agent_id=self._session.agent_id,
+                    session_id=self._session.session_id,
+                    seq=self._seq.next(),
+                    turn_id=turn_id,
+                    text=text,
+                )
             )
-        )
+        except (AgentUnavailable, Exception) as exc:
+            logger.warning(
+                f"S2S failed sending transcript.final for {self._session.session_id}: {exc}"
+            )
+            return await self._handle_mid_turn_disconnect(turn_id)
 
         parts: list[str] = []
         try:
@@ -360,8 +544,18 @@ class AgentTurnRelay:
                 if item is None:  # agent withdrew its reply (stop_speaking)
                     break
                 if isinstance(item, ErrorEvent):
+                    if item.code == "agent_disconnected":
+                        return await self._handle_mid_turn_disconnect(turn_id)
                     logger.warning(f"S2S agent error {item.code}: {item.message}")
-                    return await self._finish(turn_id, [], fallback=_AGENT_ERROR_TEXT)
+                    self._guard.clear_turn(turn_id)
+                    if item.code == "agent_reader_error":
+                        return RelayResult(
+                            reply=self._cfg.disconnect_goodbye_text,
+                            action="end",
+                            end_reason="agent_reader_error",
+                            turn_id=turn_id,
+                        )
+                    return await self._finish(turn_id, [], fallback=_AGENT_ERROR_TEXT, record=False)
                 if item.text:
                     filtered = self._guard.filter_agent_chunk(turn_id, item.text)
                     if filtered.text:
@@ -372,12 +566,15 @@ class AgentTurnRelay:
                     break
         except TimeoutError:
             logger.error(f"S2S agent timed out on {turn_id} (> {self._timeout_s}s)")
+            self._guard.clear_turn(turn_id)
             await self._send_interrupted(turn_id, heard="")
             return await self._finish(turn_id, [], fallback=_TURN_TIMEOUT_TEXT, record=False)
         except asyncio.CancelledError:
             # Realtime model was interrupted while we were waiting for the agent.
             await self._send_interrupted(turn_id, heard="")
             self._queues.pop(turn_id, None)
+            self._guard.clear_turn(turn_id)
+            self._heard_tap.clear_turn(turn_id)
             self._active_turn_id = None
             if self._tracer is not None:
                 self._tracer.discard_current()
@@ -397,12 +594,16 @@ class AgentTurnRelay:
         reply = " ".join(p.strip() for p in parts if p.strip()) or (fallback or "")
         self._active_reply = reply
         self._reply_finished = True
-        loop_tripped = self._guard.finalize_agent_turn(turn_id) if record else False
+        if record:
+            loop_tripped = self._guard.finalize_agent_turn(turn_id)
+        else:
+            self._guard.clear_turn(turn_id)
+            loop_tripped = False
         if loop_tripped:
             logger.warning(f"S2S loop breaker tripped for session={self._session.session_id}")
             reply = self._guard.policy.duplicate_reply_fallback_text
             self._active_reply = reply
-            self.pending_end_reason = "agent_loop_detected"
+            self._set_pending_end("agent_loop_detected")
         if self._tracer is not None:
             self._tracer.on_tool_end(reply)
         if reply:
@@ -434,6 +635,7 @@ class AgentTurnRelay:
         turn_id = self._active_turn_id
         if turn_id is None or not self._reply_finished:
             return
+        # Strictly use HeardTextTap on interruption so only heard text is saved.
         heard = self._heard_tap.get_heard_text(turn_id)
         if heard:
             await self._store.append_transcript(
@@ -441,6 +643,7 @@ class AgentTurnRelay:
                 TranscriptEntry(role="assistant", text=heard, turn_id=turn_id, interrupted=True),
             )
         self._heard_tap.clear_turn(turn_id)
+        self._guard.clear_turn(turn_id)
         self._active_turn_id = None
         self._reply_finished = False
         await self._send_interrupted(turn_id, heard)
@@ -452,11 +655,18 @@ class AgentTurnRelay:
         turn_id = self._active_turn_id
         if turn_id is None or not self._reply_finished:
             return
-        heard = self._heard_tap.get_heard_text(turn_id) or self._active_reply
-        if heard:
+        # On non-interrupted completion, save the complete finalized `_active_reply` rather
+        # than racing HeardTextTap across downstream frame propagation.
+        full_text = self._active_reply.strip() or self._heard_tap.get_heard_text(turn_id)
+        if full_text:
             await self._store.append_transcript(
                 self._session.session_id,
-                TranscriptEntry(role="assistant", text=heard, turn_id=turn_id, interrupted=False),
+                TranscriptEntry(
+                    role="assistant",
+                    text=full_text,
+                    turn_id=turn_id,
+                    interrupted=False,
+                ),
             )
         self._heard_tap.clear_turn(turn_id)
         self._active_turn_id = None
@@ -475,24 +685,39 @@ class AgentTurnRelay:
         if self._stopping:
             return
         self._stopping = True
-        with contextlib.suppress(Exception):
-            await self._session.send(
-                SessionEnded(
-                    agent_id=self._session.agent_id,
-                    session_id=self._session.session_id,
-                    seq=self._seq.next(),
-                    reason=reason,
+        try:
+            with contextlib.suppress(Exception):
+                await self._session.send(
+                    SessionEnded(
+                        agent_id=self._session.agent_id,
+                        session_id=self._session.session_id,
+                        seq=self._seq.next(),
+                        reason=reason,
+                    )
                 )
-            )
-        await self._session.close(reason)
-        if self._reader is not None and not self._reader.done():
-            self._reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader
+            with contextlib.suppress(Exception):
+                await self._session.close(reason)
+        finally:
+            if (
+                self._idle_disconnect_task is not None
+                and not self._idle_disconnect_task.done()
+                and self._idle_disconnect_task is not asyncio.current_task()
+            ):
+                self._idle_disconnect_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._idle_disconnect_task
+            if (
+                self._reader is not None
+                and not self._reader.done()
+                and self._reader is not asyncio.current_task()
+            ):
+                self._reader.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._reader
 
 
 class S2SSessionProcessor(FrameProcessor):
-    """Pipeline glue: lifecycle, interruption and playback events for the relay."""
+    """Pipeline glue: lifecycle, interruption, duration timer, and playback events for the relay."""
 
     def __init__(
         self,
@@ -509,23 +734,74 @@ class S2SSessionProcessor(FrameProcessor):
         self._on_session_end = on_session_end
         self._end_grace_s = end_grace_s
         self._end_task: asyncio.Task[None] | None = None
+        self._duration_task: asyncio.Task[None] | None = None
         self._ended = False
+        self._started = False
+        self._relay.set_on_pending_end(self.arm_end_grace)
+
+    def arm_end_grace(self, reason: str) -> None:
+        """Immediately arm the grace-period teardown timer when `pending_end_reason` is set."""
+        if self._ended:
+            return
+        if self._end_task is not None and not self._end_task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._end_task = asyncio.create_task(
+            self._end_after_grace(reason),
+            name=f"s2s-end-grace-{self._relay._session.session_id}",  # noqa: SLF001
+        )
+
+    def _start_duration_timer(self) -> None:
+        remaining = self._relay.guard.remaining_duration_s()
+        if remaining is None or self._duration_task is not None:
+            return
+        self._duration_task = asyncio.create_task(
+            self._session_duration_watchdog(remaining),
+            name=f"s2s-duration-{self._relay._session.session_id}",  # noqa: SLF001
+        )
+
+    async def _session_duration_watchdog(self, delay_s: float) -> None:
+        try:
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
+            if self._ended:
+                return
+            logger.info(
+                f"S2S proactive max_session_duration_s reached for "
+                f"session={self._relay._session.session_id}"  # noqa: SLF001
+            )
+            goodbye = self._relay.guard.policy.session_limit_goodbye_text
+            if goodbye:
+                await self._relay._emit_caption({"type": "caption.system", "text": goodbye})  # noqa: SLF001
+            self._relay.pending_end_reason = "max_session_duration_reached"
+            await self._end_session("max_session_duration_reached")
+        except asyncio.CancelledError:
+            return
 
     async def _end_session(self, reason: str) -> None:
         if self._ended:
             return
         self._ended = True
+        if (
+            self._end_task is not None
+            and not self._end_task.done()
+            and self._end_task is not asyncio.current_task()
+        ):
+            self._end_task.cancel()
         with contextlib.suppress(Exception):
             await self.push_frame(
                 OutputTransportMessageUrgentFrame(
-                    message={"type": "session.ended", "reason": reason}
+                    message=sanitize_caption_payload({"type": "session.ended", "reason": reason})
                 )
             )
         await self._store.end(self._relay._session.session_id, reason)  # noqa: SLF001
         if self._on_session_end is not None:
             await self._on_session_end(reason)
         else:
-            await self.push_frame(EndFrame())
+            await self.push_frame(EndWorkerFrame(reason=reason), FrameDirection.UPSTREAM)
 
     async def _end_after_grace(self, reason: str) -> None:
         try:
@@ -538,10 +814,16 @@ class S2SSessionProcessor(FrameProcessor):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, StartFrame):
+            self._started = True
             self._relay.start()
+            self._start_duration_timer()
+            if self._relay.pending_end_reason:
+                self.arm_end_grace(self._relay.pending_end_reason)
         elif isinstance(frame, EndFrame | CancelFrame):
             if self._end_task is not None and not self._end_task.done():
                 self._end_task.cancel()
+            if self._duration_task is not None and not self._duration_task.done():
+                self._duration_task.cancel()
             await self._relay.shutdown("pipeline_ended")
         elif isinstance(frame, InterruptionFrame):
             await self._relay.on_user_interrupted()
@@ -556,20 +838,20 @@ class S2SSessionProcessor(FrameProcessor):
             and self._end_task is None
             and isinstance(frame, TTSAudioRawFrame)
         ):
-            # Reply is audible; end shortly after if the model never reports BotStopped.
-            self._end_task = asyncio.create_task(
-                self._end_after_grace(self._relay.pending_end_reason)
-            )
+            self.arm_end_grace(self._relay.pending_end_reason)
 
         await self.push_frame(frame, direction)
 
 
 def build_live_service(s2s: S2SConfig, secrets: Secrets) -> Any:
-    """Create the Gemini Live service with the single `ask_agent` relay tool declared."""
+    """Create the Gemini Live service with context compression and the `ask_agent` relay tool."""
     if secrets.google_api_key is None or not secrets.google_api_key.get_secret_value():
         raise ValueError("GOOGLE_API_KEY must be set in environment / .env for S2S mode")
 
-    from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+    from pipecat.services.google.gemini_live.llm import (
+        ContextWindowCompressionParams,
+        GeminiLiveLLMService,
+    )
 
     tool = FunctionSchema(
         name=s2s.tool_name,
@@ -594,6 +876,7 @@ def build_live_service(s2s: S2SConfig, secrets: Secrets) -> Any:
             voice=s2s.voice,
             language=s2s.language,
             system_instruction=s2s.system_instruction,
+            context_window_compression=ContextWindowCompressionParams(enabled=True),
         ),
     )
 
@@ -615,11 +898,16 @@ def build_s2s_pipeline(
     store: SessionStore,
     config: GatewayConfig,
     secrets: Secrets,
+    health: ProviderHealthRegistry | None = None,
     llm_override: Any | None = None,
     enable_vad: bool = True,
     on_session_end: Callable[[str], Awaitable[None]] | None = None,
+    idle_timeout_secs: float | None = DEFAULT_IDLE_TIMEOUT_SECS,
 ) -> S2SPipelineBundle:
     """Assemble the per-session speech-to-speech pipeline (same inputs as the cascade)."""
+    install_safe_datachannel_guard(transport)
+    backpressure_check = make_datachannel_backpressure_checker(transport)
+
     s2s = config.s2s
     llm = llm_override if llm_override is not None else build_live_service(s2s, secrets)
 
@@ -630,12 +918,24 @@ def build_s2s_pipeline(
         agent_id=agent_session.agent_id,
         output_path=turns_path,
         log_transcripts=config.tracing.log_transcripts,
+        health=health,
     )
     session_proc_ref: list[S2SSessionProcessor] = []
 
     async def _push_caption(payload: dict[str, Any]) -> None:
-        if session_proc_ref:
-            await session_proc_ref[0].push_frame(OutputTransportMessageUrgentFrame(message=payload))
+        if not session_proc_ref:
+            return
+        if (
+            payload.get("type") == "caption.user"
+            and payload.get("final") is False
+            and backpressure_check()
+        ):
+            return
+        safe_payload = sanitize_caption_payload(payload)
+        with contextlib.suppress(Exception):
+            await session_proc_ref[0].push_frame(
+                OutputTransportMessageUrgentFrame(message=safe_payload)
+            )
 
     relay = AgentTurnRelay(
         session=agent_session,
@@ -650,22 +950,23 @@ def build_s2s_pipeline(
 
     async def _ask_agent(params: Any) -> None:
         args = params.arguments or {}
-        result = await relay.ask(str(args.get("user_text", "")))
-        await params.result_callback(result.to_tool_payload())
+        try:
+            result = await relay.ask(str(args.get("user_text", "")))
+            payload = result.to_tool_payload()
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await params.result_callback({"reply": "", "action": "silent"})
+            raise
+        except Exception as exc:
+            logger.exception(
+                f"S2S ask_agent tool handler failed for {agent_session.session_id}: {exc}"
+            )
+            payload = {"reply": _AGENT_ERROR_TEXT, "action": "reply"}
+        await params.result_callback(payload)
 
     llm.register_function(s2s.tool_name, _ask_agent)
 
-    vad = (
-        SileroVADAnalyzer(
-            params=VADParams(
-                confidence=config.turn_taking.vad_confidence,
-                start_secs=config.turn_taking.vad_start_secs,
-                stop_secs=config.turn_taking.vad_stop_secs,
-            )
-        )
-        if enable_vad
-        else None
-    )
+    vad = create_vad_analyzer(config.turn_taking) if enable_vad else None
     aggregators = LLMContextAggregatorPair(
         LLMContext(),
         user_params=LLMUserAggregatorParams(vad_analyzer=vad),
@@ -693,7 +994,36 @@ def build_s2s_pipeline(
             enable_usage_metrics=True,
         ),
         observers=[tracer],
+        idle_timeout_secs=idle_timeout_secs,
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
+
+    terminal_error_handled = [False]
+
+    @task.event_handler("on_pipeline_error")
+    async def _on_pipeline_error(_worker: PipelineWorker, error: ErrorFrame) -> None:
+        is_terminal = bool(
+            error.fatal or (error.processor is not None and not error.processor.is_usable)
+        )
+        if not is_terminal or terminal_error_handled[0]:
+            return
+        terminal_error_handled[0] = True
+        logger.error(
+            f"Terminal S2S pipeline error for session {agent_session.session_id} "
+            f"(processor={getattr(error.processor, 'name', 'unknown')}): {error.error}"
+        )
+        await _push_terminal_error_captions(
+            transport=transport,
+            task=task,
+            reason="provider_error",
+            message="A voice service error occurred. Ending this session now.",
+        )
+        with contextlib.suppress(Exception):
+            await store.end(agent_session.session_id, "provider_error")
+        if on_session_end is not None:
+            with contextlib.suppress(Exception):
+                await on_session_end("provider_error")
+
     return S2SPipelineBundle(
         pipeline=pipeline,
         task=task,

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -56,6 +57,9 @@ _STOPWORDS = frozenset(
         "your",
     }
 )
+
+DEFAULT_SESSION_TTL_S = 3600.0
+_MAX_IN_MEMORY_HISTORY = 100
 
 
 @dataclass(frozen=True)
@@ -175,12 +179,34 @@ class FAQAgent(AgentHandler):
         entries: list[FAQEntry] | None = None,
         min_match_score: float = 0.25,
         chunk_delay_s: float = 0.0,
+        session_ttl_s: float = DEFAULT_SESSION_TTL_S,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._entries = entries or list(DEFAULT_FAQ_ENTRIES)
         self._min_match_score = min_match_score
         self._chunk_delay_s = chunk_delay_s
+        self._session_ttl_s = max(0.0, session_ttl_s)
+        self._clock = clock or time.monotonic
         self._history: dict[str, list[dict[str, Any]]] = {}
         self._pending: dict[str, tuple[str, str]] = {}
+        self._last_activity: dict[str, float] = {}
+
+    def evict_expired_sessions(self) -> int:
+        """Remove stale session state if `SessionEnded` was never delivered."""
+        if self._session_ttl_s <= 0:
+            return 0
+        now = self._clock()
+        expired = [
+            sid for sid, last in self._last_activity.items() if (now - last) >= self._session_ttl_s
+        ]
+        for sid in expired:
+            self._history.pop(sid, None)
+            self._pending.pop(sid, None)
+            self._last_activity.pop(sid, None)
+        return len(expired)
+
+    def _touch(self, session_id: str) -> None:
+        self._last_activity[session_id] = self._clock()
 
     def lookup(self, question: str) -> FAQEntry | None:
         q_tokens = _tokenize(question)
@@ -202,14 +228,22 @@ class FAQAgent(AgentHandler):
         return best_entry
 
     async def on_session_started(self, event: SessionStarted) -> None:
+        self.evict_expired_sessions()
         if event.resumed and event.checkpoint and "history" in event.checkpoint:
-            self._history[event.session_id] = list(event.checkpoint["history"])
+            self._history[event.session_id] = list(event.checkpoint["history"])[
+                -_MAX_IN_MEMORY_HISTORY:
+            ]
         else:
             self._history[event.session_id] = []
+        self._touch(event.session_id)
 
     async def on_turn(self, ctx: TurnContext, event: TranscriptFinal) -> AsyncIterator[str]:
+        self.evict_expired_sessions()
         hist = self._history.setdefault(ctx.session_id, [])
         hist.append({"role": "user", "text": event.text, "turn_id": event.turn_id})
+        if len(hist) > _MAX_IN_MEMORY_HISTORY:
+            del hist[:-_MAX_IN_MEMORY_HISTORY]
+        self._touch(ctx.session_id)
 
         entry = self.lookup(event.text)
         answer = entry.answer if entry is not None else UNKNOWN_ANSWER
@@ -240,15 +274,24 @@ class FAQAgent(AgentHandler):
                     "interrupted": True,
                 }
             )
-        self._pending.pop(event.session_id, None)
+            if len(hist) > _MAX_IN_MEMORY_HISTORY:
+                del hist[:-_MAX_IN_MEMORY_HISTORY]
+        pending = self._pending.get(event.session_id)
+        if pending is not None and pending[0] == event.turn_id:
+            self._pending.pop(event.session_id, None)
+        self._touch(event.session_id)
 
     async def on_playback_finished(self, event: PlaybackFinished) -> None:
-        pending = self._pending.pop(event.session_id, None)
+        pending = self._pending.get(event.session_id)
         if pending and pending[0] == event.turn_id:
-            self._history.setdefault(event.session_id, []).append(
-                {"role": "assistant", "text": pending[1], "turn_id": event.turn_id}
-            )
+            self._pending.pop(event.session_id, None)
+            hist = self._history.setdefault(event.session_id, [])
+            hist.append({"role": "assistant", "text": pending[1], "turn_id": event.turn_id})
+            if len(hist) > _MAX_IN_MEMORY_HISTORY:
+                del hist[:-_MAX_IN_MEMORY_HISTORY]
+        self._touch(event.session_id)
 
     async def on_session_ended(self, event: SessionEnded) -> None:
         self._history.pop(event.session_id, None)
         self._pending.pop(event.session_id, None)
+        self._last_activity.pop(event.session_id, None)

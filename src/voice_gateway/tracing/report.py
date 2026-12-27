@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
+
 STAGES = [
     ("first_partial_ms", "First partial"),
     ("endpointing_ms", "Endpointing (VAD stop -> turn end)"),
@@ -62,11 +64,26 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for lineno, raw_line in enumerate(f, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    logger.warning(f"Skipping malformed JSONL line {lineno} in {path}: {exc}")
+                    continue
+                if not isinstance(parsed, dict):
+                    logger.warning(
+                        f"Skipping non-object JSONL line {lineno} in {path}: "
+                        f"{type(parsed).__name__}"
+                    )
+                    continue
+                rows.append(parsed)
+    except OSError as exc:
+        logger.warning(f"Failed reading JSONL file {path}: {exc}")
     return rows
 
 
