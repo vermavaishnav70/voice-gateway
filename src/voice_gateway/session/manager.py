@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import secrets
 import time
 from collections.abc import Callable
@@ -79,6 +80,64 @@ class SessionManager:
                 f"Client session limit reached ({limits.max_sessions_per_client} max)"
             )
 
+    def _bridge_has_agent(
+        self,
+        agent_id: str,
+        *,
+        owner_id: str | None = None,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
+    ) -> bool:
+        params = inspect.signature(self._bridge.has_agent).parameters
+        kwargs: dict[str, Any] = {}
+        if "owner_id" in params:
+            kwargs["owner_id"] = owner_id
+        if "allow_inprocess" in params:
+            kwargs["allow_inprocess"] = allow_inprocess
+        if "include_global_ws" in params:
+            kwargs["include_global_ws"] = include_global_ws
+        elif "include_global" in params:
+            kwargs["include_global"] = include_global_ws
+        if "allow_inprocess" not in params and "owner_id" not in params and not allow_inprocess:
+            return False
+        return bool(self._bridge.has_agent(agent_id, **kwargs))
+
+    async def _bridge_open_session(
+        self,
+        *,
+        agent_id: str,
+        session_id: str,
+        resumed: bool,
+        agent_config: dict[str, Any],
+        checkpoint: dict[str, Any] | None,
+        owner_id: str | None = None,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
+    ) -> AgentSession:
+        params = inspect.signature(self._bridge.open_session).parameters
+        kwargs: dict[str, Any] = {}
+        if "owner_id" in params:
+            kwargs["owner_id"] = owner_id
+        if "allow_inprocess" in params:
+            kwargs["allow_inprocess"] = allow_inprocess
+        if "include_global_ws" in params:
+            kwargs["include_global_ws"] = include_global_ws
+        elif "include_global" in params:
+            kwargs["include_global"] = include_global_ws
+        if "allow_inprocess" not in params and "owner_id" not in params and not allow_inprocess:
+            raise AgentUnavailable(
+                agent_id,
+                "Built-in demo agents are only available in the Console",
+            )
+        return await self._bridge.open_session(
+            agent_id=agent_id,
+            session_id=session_id,
+            resumed=resumed,
+            agent_config=agent_config,
+            checkpoint=checkpoint,
+            **kwargs,
+        )
+
     async def create_session(
         self,
         *,
@@ -88,13 +147,28 @@ class SessionManager:
         agent_config: dict[str, Any] | None = None,
         resume_session_id: str | None = None,
         voice_mode: str | None = None,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
     ) -> CreatedSession:
         mode = voice_mode or self._config.voice.default_mode
         if mode not in ("cascade", "s2s"):
             raise ValueError(f"Unknown voice_mode '{mode}' (expected 'cascade' or 's2s')")
         if mode == "s2s" and not self._config.voice.allow_s2s:
             raise SessionAccessError("Speech-to-speech mode is disabled on this gateway")
-        if not self._bridge.has_agent(agent_id):
+        bridge_owner = owner_id if (owner_id and owner_id.startswith("user:")) else None
+        if not self._bridge_has_agent(
+            agent_id,
+            owner_id=bridge_owner,
+            allow_inprocess=allow_inprocess,
+            include_global_ws=include_global_ws,
+        ):
+            if not allow_inprocess:
+                raise AgentUnavailable(
+                    agent_id,
+                    f"No remote agent connected under your account for agent_id='{agent_id}'. "
+                    "Built-in demo agents are only available in the Console; connect your own "
+                    "agent via /ws/agent with your API key.",
+                )
             raise AgentUnavailable(
                 agent_id,
                 f"No agent connected or registered for agent_id='{agent_id}'",
@@ -137,6 +211,7 @@ class SessionManager:
                         agent_id=agent_id,
                         client_id=client_id,
                         owner_id=owner_id,
+                        allow_inprocess_fallback=allow_inprocess,
                         agent_config=agent_config or {},
                         voice_mode=mode,  # type: ignore[arg-type]
                     )
@@ -145,6 +220,7 @@ class SessionManager:
                     assert existing is not None
                     existing.status = "active"
                     existing.end_reason = None
+                    existing.allow_inprocess_fallback = allow_inprocess
                     if voice_mode:
                         existing.voice_mode = mode  # type: ignore[assignment]
                     mode = existing.voice_mode
@@ -226,12 +302,16 @@ class SessionManager:
         if rec is None:
             raise KeyError(f"Unknown session_id '{session_id}'")
         resumed = rec.agent_checkpoint is not None or len(rec.transcript) > 0
-        agent_session = await self._bridge.open_session(
+        bridge_owner = rec.owner_id if (rec.owner_id and rec.owner_id.startswith("user:")) else None
+        agent_session = await self._bridge_open_session(
             agent_id=rec.agent_id,
             session_id=session_id,
             resumed=resumed,
             agent_config=rec.agent_config,
             checkpoint=rec.agent_checkpoint,
+            owner_id=bridge_owner,
+            allow_inprocess=rec.allow_inprocess_fallback,
+            include_global_ws=rec.allow_inprocess_fallback,
         )
         self._active_sessions[session_id] = agent_session
         return agent_session

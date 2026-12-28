@@ -922,6 +922,49 @@ input:focus-visible,
   color: var(--accent);
 }
 
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.btn-oauth {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  font-weight: 500;
+  text-decoration: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.btn-oauth:hover,
+.btn-oauth:focus-visible {
+  border-color: var(--accent);
+  background: rgba(61, 220, 151, 0.08);
+  outline: none;
+}
+
 .keys-card {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -1083,18 +1126,6 @@ input:focus-visible,
   color: var(--danger);
 }
 
-.status-pill.scope-session {
-  background: rgba(94, 178, 255, 0.12);
-  border-color: rgba(94, 178, 255, 0.35);
-  color: #8cc8ff;
-}
-
-.status-pill.scope-agent-ws {
-  background: rgba(240, 180, 41, 0.12);
-  border-color: rgba(240, 180, 41, 0.35);
-  color: var(--warn);
-}
-
 .key-actions {
   display: flex;
   align-items: center;
@@ -1147,38 +1178,7 @@ input:focus-visible,
   cursor: not-allowed;
 }
 
-/* ---------- Admin Bridge Keys & Quickstart Console ---------- */
-
-.keys-head-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.keys-head-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.admin-unlock-form {
-  display: flex;
-  align-items: flex-end;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.admin-unlock-form .auth-field {
-  flex: 1 1 260px;
-}
-
-.admin-divider {
-  border: 0;
-  border-top: 1px solid var(--line);
-  margin: 2px 0;
-}
+/* ---------- Quickstart Console ---------- */
 
 .quickstart-grid {
   display: flex;

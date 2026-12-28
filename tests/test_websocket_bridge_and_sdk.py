@@ -295,3 +295,164 @@ async def test_ws_heartbeat_evicts_dead_connection_allowing_restart() -> None:
         assert await sdk.wait_connected(timeout_s=2.0)
         await sdk.close()
         await t
+
+
+@pytest.mark.asyncio
+async def test_user_api_keys_private_ws_isolation_and_demo_gating() -> None:
+    """Two users connect remote WS agents with the same agent_id ('interview'):
+    - Zero collision / zero hijacking (each user routes only to their own private agent)
+    - Built-in demo agents ('echo', 'faq', 'interview') are Demo Console only (503 for user keys)
+    - Revoking Alice's key disconnects Alice's WS agent without touching Bob's
+    """
+
+    class _NamedBot(AgentHandler):
+        def __init__(self, agent_id: str, prefix: str) -> None:
+            self.agent_id = agent_id
+            self._prefix = prefix
+
+        async def on_turn(self, ctx: TurnContext, event: TranscriptFinal) -> AsyncIterator[str]:
+            yield f"{self._prefix}: {event.text}"
+
+    async with _running_gateway(bridge_cfg=BridgeConfig(mode="hybrid")) as (app, http_url, ws_url):
+        gw = app.state.gateway
+        async with (
+            httpx.AsyncClient(base_url=http_url) as alice_http,
+            httpx.AsyncClient(base_url=http_url) as bob_http,
+        ):
+            # Alice & Bob sign up and each creates a plain named User API key
+            assert (
+                await alice_http.post(
+                    "/api/auth/signup",
+                    json={"email": "alice.ws@example.com", "password": "password123"},
+                )
+            ).status_code == 201
+            alice_key_res = await alice_http.post("/api/keys", json={"name": "Alice prod"})
+            assert alice_key_res.status_code == 201
+            alice_key = alice_key_res.json()["api_key"]
+            alice_key_id = alice_key_res.json()["key_id"]
+
+            assert (
+                await bob_http.post(
+                    "/api/auth/signup",
+                    json={"email": "bob.ws@example.com", "password": "password456"},
+                )
+            ).status_code == 201
+            bob_key_res = await bob_http.post("/api/keys", json={"name": "Bob prod"})
+            assert bob_key_res.status_code == 201
+            bob_key = bob_key_res.json()["api_key"]
+
+            # Before connecting any WS agent, User API key cannot call built-in demo agents
+            async with httpx.AsyncClient(base_url=http_url) as ext:
+                assert (
+                    await ext.post(
+                        "/api/sessions",
+                        json={"agent_id": "echo"},
+                        headers={"Authorization": f"Bearer {alice_key}"},
+                    )
+                ).status_code == 503
+                assert (
+                    await ext.post(
+                        "/api/sessions",
+                        json={"agent_id": "interview"},
+                        headers={"Authorization": f"Bearer {alice_key}"},
+                    )
+                ).status_code == 503
+
+                # Both Alice AND Bob connect their own private "interview" agent simultaneously
+                sdk_alice = AgentClient(
+                    gateway_url=ws_url,
+                    api_key=alice_key,
+                    handler=_NamedBot("interview", "AliceBot"),
+                )
+                sdk_bob = AgentClient(
+                    gateway_url=ws_url,
+                    api_key=bob_key,
+                    handler=_NamedBot("interview", "BobBot"),
+                )
+                t_alice = asyncio.create_task(sdk_alice.run_forever())
+                t_bob = asyncio.create_task(sdk_bob.run_forever())
+                assert await sdk_alice.wait_connected(timeout_s=3.0)
+                assert await sdk_bob.wait_connected(timeout_s=3.0)
+
+                # User API key GET /api/agents lists ONLY that user's private WS agent
+                a_agents = (
+                    await ext.get("/api/agents", headers={"Authorization": f"Bearer {alice_key}"})
+                ).json()["agents"]
+                assert [a["agent_id"] for a in a_agents] == ["interview"]
+                assert a_agents[0]["private"] is True
+
+                # Alice creates session via her API key -> routes strictly to AliceBot
+                a_sess_res = await ext.post(
+                    "/api/sessions",
+                    json={"agent_id": "interview"},
+                    headers={"Authorization": f"Bearer {alice_key}"},
+                )
+                assert a_sess_res.status_code == 201
+                a_sid = a_sess_res.json()["session_id"]
+
+                # Bob creates session via his API key -> routes strictly to BobBot
+                b_sess_res = await ext.post(
+                    "/api/sessions",
+                    json={"agent_id": "interview"},
+                    headers={"Authorization": f"Bearer {bob_key}"},
+                )
+                assert b_sess_res.status_code == 201
+                b_sid = b_sess_res.json()["session_id"]
+
+                # Open channels and verify strict end-to-end turn isolation
+                a_chan = await gw.sessions.open_agent_channel(a_sid)
+                b_chan = await gw.sessions.open_agent_channel(b_sid)
+
+                await a_chan.send(
+                    TranscriptFinal(
+                        agent_id="interview",
+                        session_id=a_sid,
+                        seq=2,
+                        turn_id="ta-1",
+                        text="hello from alice",
+                    )
+                )
+                a_reply = []
+                async for ev in a_chan.events():
+                    if isinstance(ev, Speak):
+                        if ev.text:
+                            a_reply.append(ev.text)
+                        if ev.final:
+                            break
+                assert "AliceBot: hello from alice" in " ".join(a_reply)
+
+                await b_chan.send(
+                    TranscriptFinal(
+                        agent_id="interview",
+                        session_id=b_sid,
+                        seq=2,
+                        turn_id="tb-1",
+                        text="hello from bob",
+                    )
+                )
+                b_reply = []
+                async for ev in b_chan.events():
+                    if isinstance(ev, Speak):
+                        if ev.text:
+                            b_reply.append(ev.text)
+                        if ev.final:
+                            break
+                assert "BobBot: hello from bob" in " ".join(b_reply)
+
+                # Alice revokes her key -> Alice's WS disconnects, Bob's stays connected & working!
+                assert (await alice_http.delete(f"/api/keys/{alice_key_id}")).status_code == 200
+                await asyncio.sleep(0.15)
+                assert not sdk_alice.connected
+                assert sdk_bob.connected
+
+                b_agents = (
+                    await ext.get("/api/agents", headers={"Authorization": f"Bearer {bob_key}"})
+                ).json()["agents"]
+                assert [a["agent_id"] for a in b_agents] == ["interview"]
+
+                await a_chan.close()
+                await b_chan.close()
+                await sdk_alice.close()
+                await sdk_bob.close()
+                await t_alice
+                await t_bob

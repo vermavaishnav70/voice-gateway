@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 
 import grpc
+import riva.client.proto.riva_tts_pb2 as rtts
 from loguru import logger
 from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame
 from pipecat.services.nvidia.stt import AudioChunkIterator, NvidiaSTTService
@@ -163,10 +164,42 @@ class ResilientNvidiaTTSService(NvidiaTTSService):
         self,
         *,
         request_timeout_s: float = DEFAULT_NVIDIA_TTS_TIMEOUT_S,
+        setup_timeout_s: float | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self._request_timeout_s = max(0.1, request_timeout_s)
+        self._setup_timeout_s = (
+            max(0.1, setup_timeout_s)
+            if setup_timeout_s is not None
+            else min(5.0, self._request_timeout_s)
+        )
+        self._startup_config_error: Exception | None = None
+
+    async def _create_synthesis_config(self):
+        """Fetch synthesis config with a bounded timeout; defer failures to run_tts failover."""
+        if not self._service:
+            self._startup_config_error = RuntimeError("TTS service not initialized")
+            return None
+        try:
+            config = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._service.stub.GetRivaSynthesisConfig,
+                    rtts.RivaSynthesisConfigRequest(),
+                    metadata=self._service.auth.get_auth_metadata(),
+                    timeout=self._setup_timeout_s,
+                ),
+                timeout=self._setup_timeout_s + 1.0,
+            )
+            self._startup_config_error = None
+            return config
+        except Exception as exc:
+            self._startup_config_error = exc
+            logger.warning(
+                f"{self} synthesis config fetch failed in setup ({exc}); "
+                f"will trigger failover on synthesis"
+            )
+            return None
 
     def _synthesis_handler(self, state: _SynthesisStreamState):
         assert self._service is not None, "TTS service not initialized"
@@ -260,6 +293,16 @@ class ResilientNvidiaTTSService(NvidiaTTSService):
             self._stream_state = None
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+        if self._startup_config_error is not None:
+            exc = self._startup_config_error
+            category, _should_failover, _is_timeout = classify_provider_error(exc, str(exc))
+            await self.push_error(
+                error_msg=f"{self} startup config unavailable: {exc}",
+                exception=exc,
+                category=category,
+                force_treat_as_permanent=True,
+            )
+            return
         gen = super().run_tts(text, context_id)
         try:
             while True:

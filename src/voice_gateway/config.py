@@ -61,7 +61,7 @@ class ServerConfig(BaseModel):
 
 
 class STTProviderSpec(BaseModel):
-    provider: Literal["gemini", "nvidia", "fake"] = "gemini"
+    provider: Literal["deepgram", "gemini", "nvidia", "fake"] = "gemini"
     model: str = "gemini-3.5-transcribe-live"
     languages: list[str] = Field(default_factory=list)
     vocabulary: list[str] = Field(default_factory=list)
@@ -69,6 +69,7 @@ class STTProviderSpec(BaseModel):
     nvidia_server: str = "grpc.nvcf.nvidia.com:443"
     nvidia_function_id: str = "bb0837de-8c7b-481f-9ec8-ef5663e9c1fa"
     nvidia_use_ssl: bool = True
+    deepgram_base_url: str = ""
 
 
 class STTConfig(STTProviderSpec):
@@ -89,7 +90,7 @@ class STTConfig(STTProviderSpec):
 
 
 class TTSProviderSpec(BaseModel):
-    provider: Literal["gemini", "nvidia", "fake"] = "gemini"
+    provider: Literal["deepgram", "gemini", "nvidia", "fake"] = "gemini"
     model: str = "gemini-3.8-flash-lite-tts"
     voice: str = "Kore"
     language: str = "en-US"
@@ -98,6 +99,7 @@ class TTSProviderSpec(BaseModel):
     nvidia_server: str = "grpc.nvcf.nvidia.com:443"
     nvidia_function_id: str = "877104f7-e885-42b9-8de8-f6e4c6303969"
     nvidia_use_ssl: bool = True
+    deepgram_base_url: str = ""
 
 
 class TTSConfig(TTSProviderSpec):
@@ -316,11 +318,14 @@ class Secrets(BaseSettings):
         extra="ignore",
     )
 
+    deepgram_api_key: SecretStr | None = Field(default=None, alias="DEEPGRAM_API_KEY")
     google_api_key: SecretStr | None = Field(default=None, alias="GOOGLE_API_KEY")
     nvidia_api_key: SecretStr | None = Field(default=None, alias="NVIDIA_API_KEY")
     redis_url: str | None = Field(default=None, alias="GATEWAY_REDIS_URL")
     database_url: str | None = Field(default=None, alias="DATABASE_URL")
     gateway_database_url: str | None = Field(default=None, alias="GATEWAY_DATABASE_URL")
+    supabase_url: str | None = Field(default=None, alias="SUPABASE_URL")
+    supabase_publishable_key: str | None = Field(default=None, alias="SUPABASE_PUBLISHABLE_KEY")
     admin_api_key: SecretStr = Field(
         default=SecretStr(DEFAULT_ADMIN_API_KEY), alias="GATEWAY_ADMIN_API_KEY"
     )

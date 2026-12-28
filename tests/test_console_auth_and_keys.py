@@ -107,25 +107,28 @@ async def test_multi_user_console_auth_key_isolation_and_restart_persistence() -
         )
         assert sess_cookie.status_code == 201
 
-        # User A creates an interview API key
+        # User A creates a plain named API key (no agent_id required!)
         created_key = await client_a.post(
             "/api/keys",
-            json={"agent_id": "interview", "label": "prod-panel"},
+            json={"name": "prod-panel"},
         )
         assert created_key.status_code == 201
         k_data = created_key.json()
         raw_key = k_data["api_key"]
         key_id = k_data["key_id"]
-        assert raw_key.startswith("vgk_interview_")
+        assert raw_key.startswith("vgk_")
+        assert k_data["name"] == "prod-panel"
         assert k_data["label"] == "prod-panel"
-        assert k_data["scope"] == "session"
+        assert k_data["agent_id"] == "*"
+        assert k_data["scope"] == "user"
 
         # Listing User A's keys never exposes the raw key
         listed = (await client_a.get("/api/keys")).json()["keys"]
         assert len(listed) == 1
         assert "api_key" not in listed[0]
         assert listed[0]["key_id"] == key_id
-        assert listed[0]["scope"] == "session"
+        assert listed[0]["name"] == "prod-panel"
+        assert listed[0]["scope"] == "user"
 
         # User B signs up in a separate client cookie jar -> strict ownership isolation
         async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client_b:
@@ -149,21 +152,21 @@ async def test_multi_user_console_auth_key_isolation_and_restart_persistence() -
 
         t2 = httpx.ASGITransport(app=app2)
         async with httpx.AsyncClient(transport=t2, base_url="http://gw.local") as ext_client:
-            # Persisted Bearer key works for its scoped agent_id after restart
-            ok_sess = await ext_client.post(
+            # Built-in demo agents are Demo Console only — User API key sees empty /api/agents
+            # and receives 503 when calling built-in demo agents without a connected WS agent.
+            agents_with_key = await ext_client.get(
+                "/api/agents",
+                headers={"Authorization": f"Bearer {raw_key}"},
+            )
+            assert agents_with_key.status_code == 200
+            assert agents_with_key.json()["agents"] == []
+
+            demo_blocked = await ext_client.post(
                 "/api/sessions",
                 json={"agent_id": "interview", "client_id": "panel-backend"},
                 headers={"Authorization": f"Bearer {raw_key}"},
             )
-            assert ok_sess.status_code == 201
-
-            # Same key is forbidden (403) for a different agent_id
-            wrong_agent = await ext_client.post(
-                "/api/sessions",
-                json={"agent_id": "faq", "client_id": "panel-backend"},
-                headers={"Authorization": f"Bearer {raw_key}"},
-            )
-            assert wrong_agent.status_code == 403
+            assert demo_blocked.status_code == 503
 
             # User A logs in on app2, rotates key -> old key stops working, new key works
             login = await ext_client.post(
@@ -176,23 +179,24 @@ async def test_multi_user_console_auth_key_isolation_and_restart_persistence() -
             new_key = rot.json()["api_key"]
             new_key_id = rot.json()["key_id"]
             assert new_key != raw_key
+            assert new_key.startswith("vgk_")
+            assert rot.json()["name"] == "prod-panel"
+            assert rot.json()["scope"] == "user"
 
             # Logout so cookie doesn't bypass Bearer check
             await ext_client.post("/api/auth/logout")
             assert (
-                await ext_client.post(
-                    "/api/sessions",
-                    json={"agent_id": "interview", "client_id": "panel-backend"},
+                await ext_client.get(
+                    "/api/agents",
                     headers={"Authorization": f"Bearer {raw_key}"},
                 )
             ).status_code == 401
             assert (
-                await ext_client.post(
-                    "/api/sessions",
-                    json={"agent_id": "interview", "client_id": "panel-backend"},
+                await ext_client.get(
+                    "/api/agents",
                     headers={"Authorization": f"Bearer {new_key}"},
                 )
-            ).status_code == 201
+            ).status_code == 200
 
             # Re-login and revoke new key -> Bearer returns 401
             await ext_client.post(
@@ -202,9 +206,8 @@ async def test_multi_user_console_auth_key_isolation_and_restart_persistence() -
             assert (await ext_client.delete(f"/api/keys/{new_key_id}")).status_code == 200
             await ext_client.post("/api/auth/logout")
             assert (
-                await ext_client.post(
-                    "/api/sessions",
-                    json={"agent_id": "interview", "client_id": "panel-backend"},
+                await ext_client.get(
+                    "/api/agents",
                     headers={"Authorization": f"Bearer {new_key}"},
                 )
             ).status_code == 401
@@ -358,3 +361,90 @@ async def test_postgres_auth_store_queries_and_schema() -> None:
     assert await pg.revoke_key("key_abc123", owner_id="wrong_owner") is False
     assert await pg.revoke_key("key_abc123", owner_id=user.user_id) is True
     assert (await pg.get_key_by_hash("deadbeef")).revoked is True  # type: ignore[union-attr]
+
+
+def test_prepare_asyncpg_pool_kwargs_neon_and_supabase() -> None:
+    from voice_gateway.auth.store import _prepare_asyncpg_pool_kwargs
+
+    neon = _prepare_asyncpg_pool_kwargs(
+        "postgresql://user:pass@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb"
+        "?sslmode=require&channel_binding=require"
+    )
+    assert neon["statement_cache_size"] == 0
+    assert "channel_binding" not in neon["dsn"]
+    assert "sslmode=require" in neon["dsn"]
+
+    supa = _prepare_asyncpg_pool_kwargs(
+        "postgresql://postgres.ref:pass@aws-0-ap-south-1.pooler.supabase.com:6543/postgres"
+        "?sslmode=require"
+    )
+    assert supa["statement_cache_size"] == 0
+    assert "sslmode=require" in supa["dsn"]
+
+    direct = _prepare_asyncpg_pool_kwargs("postgresql://user:pass@localhost:5432/gateway")
+    assert "statement_cache_size" not in direct
+
+
+@pytest.mark.asyncio
+async def test_supabase_auth_client_signup_and_login() -> None:
+    import json
+
+    import httpx
+
+    from voice_gateway.auth.supabase import (
+        SupabaseAuthClient,
+        SupabaseEmailExistsError,
+        SupabaseInvalidCredentialsError,
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        assert request.headers.get("apikey") == "sb_pub_test"
+        if request.url.path == "/auth/v1/signup":
+            if body["email"] == "dup@example.com":
+                return httpx.Response(
+                    200,
+                    json={
+                        "user": {"id": "u-1", "email": "dup@example.com", "identities": []},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "tok",
+                    "user": {
+                        "id": "sb-user-123",
+                        "email": body["email"],
+                        "identities": [{"id": "id-1"}],
+                    },
+                },
+            )
+        if request.url.path == "/auth/v1/token":
+            if body["password"] == "rightpass":
+                return httpx.Response(
+                    200,
+                    json={"user": {"id": "sb-user-123", "email": body["email"]}},
+                )
+            return httpx.Response(400, json={"error_description": "Invalid login credentials"})
+        return httpx.Response(404)
+
+    client = SupabaseAuthClient(
+        "https://example.supabase.co",
+        "sb_pub_test",
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        signed_up = await client.signup("dev@example.com", "rightpass")
+        assert signed_up.user_id == "sb-user-123"
+        assert signed_up.email_confirmed is True
+
+        with pytest.raises(SupabaseEmailExistsError):
+            await client.signup("dup@example.com", "rightpass")
+
+        logged_in = await client.login("dev@example.com", "rightpass")
+        assert logged_in.user_id == "sb-user-123"
+
+        with pytest.raises(SupabaseInvalidCredentialsError):
+            await client.login("dev@example.com", "wrongpass")
+    finally:
+        await client.aclose()

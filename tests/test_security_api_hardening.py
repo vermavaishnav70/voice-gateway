@@ -140,16 +140,18 @@ async def test_key_revoke_rotate_disconnects_ws_and_preserves_user_keys() -> Non
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client:
-        # User signs up & mints a session-scoped key for interview
+        # User signs up & creates a plain named user-owned API key
         assert (
             await client.post(
                 "/api/auth/signup", json={"email": "u1@example.com", "password": "password123"}
             )
         ).status_code == 201
-        ukey_resp = await client.post("/api/keys", json={"agent_id": "interview", "label": "app"})
+        ukey_resp = await client.post("/api/keys", json={"name": "app"})
         assert ukey_resp.status_code == 201
         ukey = ukey_resp.json()
-        assert ukey["scope"] == "session"
+        assert ukey["scope"] == "user"
+        assert ukey["agent_id"] == "*"
+        assert ukey["name"] == "app"
 
         # Admin issues & rotates admin key for interview -> must NOT wipe console user's key!
         adm1 = await client.post(
@@ -160,16 +162,21 @@ async def test_key_revoke_rotate_disconnects_ws_and_preserves_user_keys() -> Non
         assert adm2.status_code == 200 and adm2.json()["scope"] == "agent_ws"
         assert gw.ws_bridge.disconnect_agent.await_count >= 2
 
-        # Console user's key is still active!
+        # Console user's key is still active for both session and agent_ws!
         assert (
             await gw.key_manager.verify_raw_key_async(ukey["api_key"], required_scope="session")
-            == "interview"
+            == "*"
+        )
+        assert (
+            await gw.key_manager.verify_raw_key_async(ukey["api_key"], required_scope="agent_ws")
+            == "*"
         )
 
         # User rotates key -> triggers disconnect_by_key_id; rotating old revoked key -> 409!
         rot = await client.post(f"/api/keys/{ukey['key_id']}/rotate")
         assert rot.status_code == 200
-        assert rot.json()["scope"] == "session"
+        assert rot.json()["scope"] == "user"
+        assert rot.json()["agent_id"] == "*"
         gw.ws_bridge.disconnect_by_key_id.assert_awaited_with(ukey["key_id"])
 
         rot_again = await client.post(f"/api/keys/{ukey['key_id']}/rotate")
@@ -1199,6 +1206,10 @@ async def test_postgres_auth_store_schema_advisory_lock_and_constraints() -> Non
     executed: list[str] = []
 
     class _Conn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
         async def execute(self, sql: str, *args: Any) -> str:
             executed.append(sql)
             return "OK"
@@ -1215,8 +1226,7 @@ async def test_postgres_auth_store_schema_advisory_lock_and_constraints() -> Non
 
     pg = PostgresAuthStore("postgresql://fake/db", pool=_Pool())
     await pg.init()
-    assert any("pg_advisory_lock" in q for q in executed)
-    assert any("pg_advisory_unlock" in q for q in executed)
+    assert any("pg_advisory_xact_lock" in q for q in executed)
 
     with pytest.raises(DuplicateEmailError):
         await pg.create_user("email_dup@example.com", "hash")
@@ -1259,7 +1269,7 @@ async def test_security_headers_csrf_and_body_size_limits() -> None:
         assert (
             await client.post(
                 "/api/keys",
-                json={"agent_id": "echo"},
+                json={"name": "test-key"},
                 headers={"Origin": "https://evil.example"},
             )
         ).status_code == 403
@@ -1267,7 +1277,7 @@ async def test_security_headers_csrf_and_body_size_limits() -> None:
         assert (
             await client.post(
                 "/api/keys",
-                json={"agent_id": "echo"},
+                json={"name": "test-key"},
                 headers={"Origin": "null"},
             )
         ).status_code == 403
@@ -1275,7 +1285,7 @@ async def test_security_headers_csrf_and_body_size_limits() -> None:
         assert (
             await client.post(
                 "/api/keys",
-                json={"agent_id": "echo"},
+                json={"name": "test-key"},
                 headers={"Referer": "https://evil.example/attack.html"},
             )
         ).status_code == 403
@@ -1283,7 +1293,7 @@ async def test_security_headers_csrf_and_body_size_limits() -> None:
         assert (
             await client.post(
                 "/api/keys",
-                json={"agent_id": "echo"},
+                json={"name": "test-key"},
                 headers={"Origin": "https://console.example.com"},
             )
         ).status_code == 403
@@ -1291,7 +1301,7 @@ async def test_security_headers_csrf_and_body_size_limits() -> None:
         assert (
             await client.post(
                 "/api/keys",
-                json={"agent_id": "echo"},
+                json={"name": "test-key"},
                 headers={
                     "Origin": "https://console.example.com",
                     "X-Requested-With": "fetch",
@@ -1302,7 +1312,7 @@ async def test_security_headers_csrf_and_body_size_limits() -> None:
         assert (
             await client.post(
                 "/api/keys",
-                json={"agent_id": "echo"},
+                json={"name": "test-key-2"},
                 headers={"Origin": "http://gw.local"},
             )
         ).status_code == 201
@@ -1310,7 +1320,7 @@ async def test_security_headers_csrf_and_body_size_limits() -> None:
         # Body > max_request_body_bytes (1024) -> 413
         oversized = await client.post(
             "/api/keys",
-            content=b'{"agent_id":"echo","label":"' + (b"a" * 2000) + b'"}',
+            content=b'{"name":"' + (b"a" * 2000) + b'"}',
             headers={"Content-Type": "application/json"},
         )
         assert oversized.status_code == 413

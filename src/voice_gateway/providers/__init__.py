@@ -1,5 +1,11 @@
-"""STT and TTS provider builders (Gemini, NVIDIA Riva, Fake) and failover."""
+"""STT and TTS provider builders (Deepgram, Gemini, NVIDIA Riva, Fake) and failover."""
 
+from voice_gateway.providers.deepgram import (
+    ResilientDeepgramSTTService,
+    ResilientDeepgramTTSService,
+    build_deepgram_stt,
+    build_deepgram_tts,
+)
 from voice_gateway.providers.factory import (
     build_single_stt,
     build_single_tts,
@@ -20,10 +26,14 @@ __all__ = [
     "FakeSTTService",
     "FakeTTSService",
     "ProviderHealthRegistry",
+    "ResilientDeepgramSTTService",
+    "ResilientDeepgramTTSService",
     "ResilientGeminiTTSService",
     "ResilientNvidiaSTTService",
     "ResilientNvidiaTTSService",
     "RotatingGeminiSTTService",
+    "build_deepgram_stt",
+    "build_deepgram_tts",
     "build_failover_switcher",
     "build_single_stt",
     "build_single_tts",

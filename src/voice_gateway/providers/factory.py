@@ -16,6 +16,7 @@ from voice_gateway.config import (
     TTSConfig,
     TTSProviderSpec,
 )
+from voice_gateway.providers.deepgram import build_deepgram_stt, build_deepgram_tts
 from voice_gateway.providers.failover import ProviderHealthRegistry, build_failover_switcher
 from voice_gateway.providers.fake import FakeSTTService, FakeTTSService
 from voice_gateway.providers.gemini import build_gemini_stt, build_gemini_tts
@@ -51,6 +52,8 @@ def build_single_stt(
     *,
     clock: Callable[[], float] | None = None,
 ) -> STTService:
+    if spec.provider == "deepgram":
+        return build_deepgram_stt(spec, secrets)
     if spec.provider == "gemini":
         return build_gemini_stt(spec, secrets, clock=clock)
     if spec.provider == "nvidia":
@@ -61,6 +64,8 @@ def build_single_stt(
 
 
 def build_single_tts(spec: TTSProviderSpec, secrets: Secrets) -> TTSService:
+    if spec.provider == "deepgram":
+        return build_deepgram_tts(spec, secrets)
     if spec.provider == "gemini":
         return build_gemini_tts(spec, secrets)
     if spec.provider == "nvidia":

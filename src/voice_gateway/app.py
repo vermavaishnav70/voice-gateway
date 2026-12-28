@@ -17,12 +17,12 @@ from datetime import UTC, datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pipecat.frames.frames import EndFrame, LLMRunFrame
@@ -57,7 +57,15 @@ from voice_gateway.auth import (
     normalize_email,
     verify_password_async,
 )
+from voice_gateway.auth.supabase import (
+    SupabaseAuthClient,
+    SupabaseAuthError,
+    SupabaseAuthUnavailableError,
+    SupabaseEmailExistsError,
+    SupabaseInvalidCredentialsError,
+)
 from voice_gateway.bridge.auth import (
+    USER_KEY_AGENT_WILDCARD,
     AgentKeyManager,
     KeyAlreadyRevokedError,
     validate_agent_id,
@@ -469,6 +477,22 @@ class ClientTimingPayload(BaseModel):
         return value
 
 
+class CreateUserKeyRequest(BaseModel):
+    name: str = Field(default="", max_length=80)
+    label: str = Field(default="", max_length=80)
+
+    @field_validator("name", "label")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        if _has_control_chars(value):
+            raise ValueError("name must not contain control characters")
+        return value.strip()
+
+    @property
+    def resolved_name(self) -> str:
+        return self.name or self.label
+
+
 class IssueKeyRequest(BaseModel):
     agent_id: str = Field(min_length=1, max_length=64)
     label: str = Field(default="", max_length=80)
@@ -489,6 +513,10 @@ class IssueKeyRequest(BaseModel):
 class AuthCredentialsRequest(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     password: str = Field(min_length=1, max_length=256)
+
+
+class OAuthCallbackRequest(BaseModel):
+    access_token: str = Field(min_length=10, max_length=8192)
 
 
 def _sanitize_json_value(value: Any) -> Any:
@@ -625,6 +653,13 @@ def create_app(
         secrets.session_signing_secret.get_secret_value(),
         ttl_s=config.limits.console_session_ttl_s,
     )
+    supabase_auth: SupabaseAuthClient | None = None
+    if secrets.supabase_url and secrets.supabase_publishable_key:
+        supabase_auth = SupabaseAuthClient(
+            secrets.supabase_url,
+            secrets.supabase_publishable_key,
+        )
+        logger.info(f"Supabase Auth enabled ({secrets.supabase_url})")
     key_manager = AgentKeyManager(initial_keys=secrets.parsed_agent_keys(), store=auth_store)
     registry = AgentRegistry()
     if register_default_inprocess_agents and config.bridge.register_default_agents:
@@ -760,6 +795,12 @@ def create_app(
                     await asyncio.wait_for(close_coro, timeout=5.0)
                 except Exception as exc:
                     logger.warning(f"Error closing {label}: {exc}")
+
+            if supabase_auth is not None:
+                try:
+                    await asyncio.wait_for(supabase_auth.aclose(), timeout=5.0)
+                except Exception as exc:
+                    logger.warning(f"Error closing supabase_auth: {exc}")
 
             if redis_client is not None:
                 try:
@@ -1001,6 +1042,7 @@ def create_app(
             "max_concurrent_sessions": config.limits.max_concurrent_sessions,
             "auth": {
                 "store": "postgres" if isinstance(auth_store, PostgresAuthStore) else "memory",
+                "provider": "supabase" if supabase_auth is not None else "local",
                 "require_api_key_for_sessions": config.limits.require_api_key_for_sessions,
             },
         }
@@ -1063,15 +1105,46 @@ def create_app(
         x_session_token: str | None = Header(default=None),
         x_admin_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        if not await _is_any_authenticated(
-            request,
-            authorization=authorization,
-            x_api_key=x_api_key,
-            x_session_token=x_session_token,
-            x_admin_key=x_admin_key,
-        ):
-            raise HTTPException(status_code=401, detail="Authentication required")
-        return {"agents": bridge.list_agents()}
+        # 1. Admin key: sees global WS agents + demo agents
+        if _is_valid_admin(secrets, x_admin_key):
+            return {"agents": bridge.list_agents(owner_id=None, include_inprocess=True)}
+
+        # 2. Console user cookie: sees their own private WS agents + global WS + demo agents
+        claims = await _current_console_user(request)
+        if claims is not None:
+            return {
+                "agents": bridge.list_agents(
+                    owner_id=f"user:{claims.user_id}",
+                    include_inprocess=True,
+                    include_global_ws=True,
+                )
+            }
+
+        # 3. API key: user keys see ONLY their own connected WS agents (no demo agents)
+        raw_key = _extract_token(authorization, x_api_key)
+        if raw_key:
+            key_rec = await key_manager.verify_raw_key_record_async(
+                raw_key, required_scope="session"
+            )
+            if key_rec is not None:
+                if key_rec.owner_id is not None:
+                    return {
+                        "agents": bridge.list_agents(
+                            owner_id=f"user:{key_rec.owner_id}",
+                            include_inprocess=False,
+                            include_global_ws=False,
+                        )
+                    }
+                return {"agents": bridge.list_agents(owner_id=None, include_inprocess=True)}
+
+        # 4. Session token
+        session_tok = _extract_token(authorization, x_session_token)
+        if session_tok:
+            with contextlib.suppress(SessionAccessError):
+                access.verify(session_tok)
+                return {"agents": bridge.list_agents(owner_id=None, include_inprocess=True)}
+
+        raise HTTPException(status_code=401, detail="Authentication required")
 
     @app.get("/api/ice-servers")
     async def get_ice_servers(
@@ -1109,6 +1182,43 @@ def create_app(
             f"auth:signup:email:{email}",
             limit=config.limits.auth_rate_limit_per_email,
         )
+        if supabase_auth is not None:
+            try:
+                sb_user = await supabase_auth.signup(email, body.password)
+            except SupabaseEmailExistsError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except SupabaseAuthUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except SupabaseAuthError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            existing = await auth_store.get_user_by_id(sb_user.user_id)
+            if existing is None:
+                try:
+                    user = await auth_store.create_user(
+                        sb_user.email,
+                        "!supabase-auth",
+                        user_id=sb_user.user_id,
+                    )
+                except DuplicateEmailError:
+                    existing = await auth_store.get_user_by_email(sb_user.email)
+                    if existing is None:
+                        raise HTTPException(
+                            status_code=409, detail="An account with this email already exists"
+                        ) from None
+                    user = existing
+            else:
+                user = existing
+            if not sb_user.email_confirmed:
+                return {
+                    "authenticated": False,
+                    "confirmation_required": True,
+                    "user_id": user.user_id,
+                    "email": user.email,
+                }
+            token, _exp = console_sessions.issue(user_id=user.user_id, email=user.email)
+            _set_console_cookie(response, request, token)
+            return {"authenticated": True, "user_id": user.user_id, "email": user.email}
+
         try:
             pw_hash = await hash_password_async(body.password, semaphore=scrypt_semaphore)
         except ValueError as exc:
@@ -1140,6 +1250,34 @@ def create_app(
             f"auth:login:email:{email}",
             limit=config.limits.auth_rate_limit_per_email,
         )
+        if supabase_auth is not None:
+            try:
+                sb_user = await supabase_auth.login(email, body.password)
+            except SupabaseInvalidCredentialsError as exc:
+                raise HTTPException(status_code=401, detail=str(exc)) from exc
+            except SupabaseAuthUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except SupabaseAuthError as exc:
+                raise HTTPException(status_code=401, detail="Invalid email or password") from exc
+            user = await auth_store.get_user_by_id(sb_user.user_id)
+            if user is None:
+                try:
+                    user = await auth_store.create_user(
+                        sb_user.email,
+                        "!supabase-auth",
+                        user_id=sb_user.user_id,
+                    )
+                except DuplicateEmailError:
+                    existing = await auth_store.get_user_by_email(sb_user.email)
+                    if existing is None:
+                        raise HTTPException(
+                            status_code=401, detail="Invalid email or password"
+                        ) from None
+                    user = existing
+            token, _exp = console_sessions.issue(user_id=user.user_id, email=user.email)
+            _set_console_cookie(response, request, token)
+            return {"authenticated": True, "user_id": user.user_id, "email": user.email}
+
         user = await auth_store.get_user_by_email(email)
         if user is None:
             # Dummy scrypt check prevents timing-based email enumeration.
@@ -1177,9 +1315,67 @@ def create_app(
     @app.get("/api/auth/me")
     async def auth_me(request: Request) -> dict[str, Any]:
         claims = await _current_console_user(request)
+        base: dict[str, Any] = {"github_oauth_enabled": True} if supabase_auth is not None else {}
         if claims is None:
-            return {"authenticated": False}
-        return {"authenticated": True, "user_id": claims.user_id, "email": claims.email}
+            return {"authenticated": False, **base}
+        return {"authenticated": True, "user_id": claims.user_id, "email": claims.email, **base}
+
+    @app.get("/api/auth/oauth/github")
+    async def auth_oauth_github(request: Request) -> Response:
+        if supabase_auth is None or not secrets.supabase_url:
+            raise HTTPException(status_code=404, detail="GitHub OAuth is not configured")
+        proto = (
+            request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip()
+            or request.url.scheme
+        )
+        host = (
+            request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
+            or request.headers.get("host", "")
+            or request.url.netloc
+        )
+        redirect_to = f"{proto}://{host}/"
+        sb_base = secrets.supabase_url.rstrip("/")
+        authorize_url = (
+            f"{sb_base}/auth/v1/authorize?provider=github&redirect_to={quote(redirect_to, safe='')}"
+        )
+        return RedirectResponse(url=authorize_url, status_code=302)
+
+    @app.post("/api/auth/oauth/callback")
+    async def auth_oauth_callback(
+        body: OAuthCallbackRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        if supabase_auth is None:
+            raise HTTPException(status_code=404, detail="OAuth is not configured")
+        ip = _client_ip(request)
+        _check_rate_limit(f"auth:oauth:ip:{ip}", limit=config.limits.auth_rate_limit_per_ip)
+        try:
+            sb_user = await supabase_auth.get_user(body.access_token)
+        except SupabaseInvalidCredentialsError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except SupabaseAuthUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except SupabaseAuthError as exc:
+            raise HTTPException(status_code=401, detail="OAuth login failed") from exc
+        user = await auth_store.get_user_by_id(sb_user.user_id)
+        if user is None:
+            try:
+                user = await auth_store.create_user(
+                    sb_user.email,
+                    "!supabase-oauth",
+                    user_id=sb_user.user_id,
+                )
+            except DuplicateEmailError:
+                existing = await auth_store.get_user_by_email(sb_user.email)
+                if existing is None:
+                    raise HTTPException(
+                        status_code=409, detail="An account with this email already exists"
+                    ) from None
+                user = existing
+        token, _exp = console_sessions.issue(user_id=user.user_id, email=user.email)
+        _set_console_cookie(response, request, token)
+        return {"authenticated": True, "user_id": user.user_id, "email": user.email}
 
     @app.get("/api/keys")
     async def user_list_keys(request: Request) -> dict[str, Any]:
@@ -1187,16 +1383,15 @@ def create_app(
         return {"keys": await key_manager.list_keys_async(owner_id=claims.user_id)}
 
     @app.post("/api/keys", status_code=201)
-    async def user_create_key(body: IssueKeyRequest, request: Request) -> dict[str, Any]:
+    async def user_create_key(body: CreateUserKeyRequest, request: Request) -> dict[str, Any]:
         _check_rate_limit(
             f"keys:ip:{_client_ip(request)}", limit=config.limits.keys_rate_limit_per_ip
         )
         claims = await _require_console_user(request)
-        raw_key, rec = await key_manager.issue_key_async(
-            body.agent_id,
+        _check_rate_limit(f"keys:user:{claims.user_id}", limit=config.limits.keys_rate_limit_per_ip)
+        raw_key, rec = await key_manager.issue_user_key_async(
             owner_id=claims.user_id,
-            label=body.label,
-            scope="session",
+            name=body.resolved_name,
         )
         return {**rec.to_public_dict(), "api_key": raw_key}
 
@@ -1245,35 +1440,67 @@ def create_app(
 
         owner_id: str | None = None
         authorized = False
+        allow_inprocess = True
+        include_global_ws = True
 
         # 1. Check X-Admin-Key FIRST so DB outages never break admin session creation.
         if _is_valid_admin(secrets, x_admin_key):
             authorized = True
             owner_id = f"admin:{body.client_id}"
         else:
-            # 2. Check Console user cookie
+            # 2. Check Console user cookie (Demo Console can call demo agents + own WS agents)
             claims = await _current_console_user(request)
             if claims is not None:
+                _check_rate_limit(
+                    f"sessions:user:{claims.user_id}",
+                    limit=config.limits.sessions_rate_limit_per_ip,
+                )
                 authorized = True
                 owner_id = f"user:{claims.user_id}"
             else:
-                # 3. Check scoped API key (accepts both "session" and "agent_ws" scopes)
+                # 3. Check API key
                 raw_key = _extract_token(authorization, x_api_key)
                 if raw_key:
                     key_rec = await key_manager.verify_raw_key_record_async(
                         raw_key, required_scope="session"
                     )
                     if key_rec is not None:
-                        if key_rec.agent_id != body.agent_id:
-                            raise HTTPException(
-                                status_code=403,
-                                detail=(
-                                    f"API key is scoped to agent '{key_rec.agent_id}', "
-                                    f"not '{body.agent_id}'"
-                                ),
+                        if key_rec.owner_id is not None:
+                            # User-owned API key: per-user rate limit & private WS agents only
+                            _check_rate_limit(
+                                f"sessions:user:{key_rec.owner_id}",
+                                limit=config.limits.sessions_rate_limit_per_ip,
                             )
-                        authorized = True
-                        owner_id = f"key:{key_rec.key_id}"
+                            if (
+                                key_rec.agent_id != USER_KEY_AGENT_WILDCARD
+                                and key_rec.agent_id != body.agent_id
+                            ):
+                                raise HTTPException(
+                                    status_code=403,
+                                    detail=(
+                                        f"API key is scoped to agent '{key_rec.agent_id}', "
+                                        f"not '{body.agent_id}'"
+                                    ),
+                                )
+                            authorized = True
+                            owner_id = f"user:{key_rec.owner_id}"
+                            allow_inprocess = False
+                            include_global_ws = False
+                        else:
+                            # Legacy/admin global agent-bound key
+                            if (
+                                key_rec.agent_id != USER_KEY_AGENT_WILDCARD
+                                and key_rec.agent_id != body.agent_id
+                            ):
+                                raise HTTPException(
+                                    status_code=403,
+                                    detail=(
+                                        f"API key is scoped to agent '{key_rec.agent_id}', "
+                                        f"not '{body.agent_id}'"
+                                    ),
+                                )
+                            authorized = True
+                            owner_id = f"key:{key_rec.key_id}"
 
         if config.limits.require_api_key_for_sessions and not authorized:
             raise HTTPException(
@@ -1289,6 +1516,8 @@ def create_app(
                 agent_config=body.agent_config,
                 resume_session_id=body.resume_session_id,
                 voice_mode=body.voice_mode,
+                allow_inprocess=allow_inprocess,
+                include_global_ws=include_global_ws,
             )
         except AgentUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc

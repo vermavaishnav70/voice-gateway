@@ -15,7 +15,11 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 from loguru import logger
 
-from voice_gateway.bridge.auth import AgentKeyManager
+from voice_gateway.bridge.auth import (
+    USER_KEY_AGENT_WILDCARD,
+    AgentKeyManager,
+    validate_agent_id,
+)
 from voice_gateway.bridge.base import AgentUnavailable
 from voice_gateway.config import BridgeConfig
 from voice_gateway.contract.control import (
@@ -103,10 +107,12 @@ class WebSocketAgentSession:
         bridge: WebSocketBridge,
         agent_id: str,
         session_id: str,
+        route_key: str | None = None,
         queue_maxsize: int = 64,
     ) -> None:
         self._bridge = bridge
         self.agent_id = agent_id
+        self.route_key = route_key or agent_id
         self.session_id = session_id
         self._queue: asyncio.Queue[AgentToGateway | None] = asyncio.Queue(maxsize=queue_maxsize)
         self._reconnected_event = asyncio.Event()
@@ -158,7 +164,7 @@ class WebSocketAgentSession:
             event = event.model_copy(update={"seq": self._out_seq.next()})
         else:
             self._out_seq.advance_to(event.seq)
-        await self._bridge._send_to_agent(self.agent_id, event.model_dump(mode="json"))
+        await self._bridge._send_to_route(self.route_key, event.model_dump(mode="json"))
 
     async def deliver_from_agent(self, event: AgentToGateway) -> None:
         if self._closed:
@@ -222,7 +228,7 @@ class WebSocketAgentSession:
         self._closed = True
         self._connected = False
         self._reconnected_event.set()
-        self._bridge._unregister_session(self.agent_id, self.session_id, self)
+        self._bridge._unregister_session(self.route_key, self.session_id, self)
         _put_nonblocking(self._queue, None)
 
 
@@ -232,6 +238,8 @@ class _AgentConnection:
     instance_id: str
     protocol_version: int
     websocket: WebSocket
+    route_key: str = ""
+    owner_id: str | None = None
     key_id: str | None = None
     last_pong_at: float = field(default_factory=time.monotonic)
     pending_ping_nonces: deque[str] = field(default_factory=lambda: deque(maxlen=4))
@@ -239,6 +247,10 @@ class _AgentConnection:
     heartbeat_task: asyncio.Task[None] | None = None
     closed: bool = False
     disconnect_notified: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.route_key:
+            self.route_key = self.agent_id
 
 
 class WebSocketBridge:
@@ -265,29 +277,92 @@ class WebSocketBridge:
         # Per-agent registration/eviction lock to prevent TOCTOU duplicate connections
         self._agent_locks: dict[str, asyncio.Lock] = {}
 
-    def _get_agent_lock(self, agent_id: str) -> asyncio.Lock:
-        lock = self._agent_locks.get(agent_id)
+    @staticmethod
+    def _route_key(agent_id: str, owner_id: str | None = None) -> str:
+        if owner_id:
+            return f"{owner_id}/{agent_id}"
+        return agent_id
+
+    def _resolve_route_key(
+        self,
+        agent_id: str,
+        *,
+        owner_id: str | None = None,
+        include_global: bool = True,
+    ) -> str | None:
+        if owner_id:
+            scoped = self._route_key(agent_id, owner_id)
+            conn = self._connections.get(scoped)
+            if conn is not None and not conn.closed:
+                return scoped
+        if include_global or owner_id is None:
+            conn = self._connections.get(agent_id)
+            if conn is not None and not conn.closed:
+                return agent_id
+        return None
+
+    def _get_agent_lock(self, route_key: str) -> asyncio.Lock:
+        lock = self._agent_locks.get(route_key)
         if lock is None:
             lock = asyncio.Lock()
-            self._agent_locks[agent_id] = lock
+            self._agent_locks[route_key] = lock
         return lock
 
-    def has_agent(self, agent_id: str) -> bool:
-        conn = self._connections.get(agent_id)
-        return conn is not None and not conn.closed
+    def has_agent(
+        self,
+        agent_id: str,
+        *,
+        owner_id: str | None = None,
+        include_global: bool = True,
+    ) -> bool:
+        return (
+            self._resolve_route_key(
+                agent_id,
+                owner_id=owner_id,
+                include_global=include_global,
+            )
+            is not None
+        )
 
-    def list_agents(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "agent_id": conn.agent_id,
-                "instance_id": conn.instance_id,
-                "transport": "websocket",
-                "connected": not conn.closed,
-                "active_sessions": len(self._sessions.get(conn.agent_id, {})),
-            }
-            for conn in self._connections.values()
-            if not conn.closed
-        ]
+    def list_agents(
+        self,
+        *,
+        owner_id: str | None = None,
+        include_global: bool = True,
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        # User's own private WS agents come first so they shadow global agents of the same name.
+        if owner_id:
+            for conn in self._connections.values():
+                if conn.closed or conn.owner_id != owner_id:
+                    continue
+                seen_ids.add(conn.agent_id)
+                results.append(
+                    {
+                        "agent_id": conn.agent_id,
+                        "instance_id": conn.instance_id,
+                        "transport": "websocket",
+                        "connected": True,
+                        "private": True,
+                        "active_sessions": len(self._sessions.get(conn.route_key, {})),
+                    }
+                )
+        if include_global or owner_id is None:
+            for conn in self._connections.values():
+                if conn.closed or conn.owner_id is not None or conn.agent_id in seen_ids:
+                    continue
+                results.append(
+                    {
+                        "agent_id": conn.agent_id,
+                        "instance_id": conn.instance_id,
+                        "transport": "websocket",
+                        "connected": True,
+                        "private": False,
+                        "active_sessions": len(self._sessions.get(conn.route_key, {})),
+                    }
+                )
+        return results
 
     async def open_session(
         self,
@@ -297,8 +372,15 @@ class WebSocketBridge:
         resumed: bool = False,
         agent_config: dict[str, Any] | None = None,
         checkpoint: dict[str, Any] | None = None,
+        owner_id: str | None = None,
+        include_global: bool = True,
     ) -> WebSocketAgentSession:
-        if not self.has_agent(agent_id):
+        route_key = self._resolve_route_key(
+            agent_id,
+            owner_id=owner_id,
+            include_global=include_global,
+        )
+        if route_key is None:
             raise AgentUnavailable(agent_id, "No remote agent WebSocket connected")
 
         # Cleanly close any existing session using the same session_id before replacing it
@@ -308,18 +390,19 @@ class WebSocketBridge:
             if existing_sess is not None:
                 logger.warning(
                     f"Replacing existing WebSocketAgentSession '{session_id}' "
-                    f"(previous owner='{existing_owner}', new owner='{agent_id}')"
+                    f"(previous owner='{existing_owner}', new owner='{route_key}')"
                 )
                 await existing_sess.close(reason="replaced")
 
         session = WebSocketAgentSession(
             bridge=self,
             agent_id=agent_id,
+            route_key=route_key,
             session_id=session_id,
             queue_maxsize=self._cfg.session_queue_maxsize,
         )
-        self._sessions.setdefault(agent_id, {})[session_id] = session
-        self._session_owners[session_id] = agent_id
+        self._sessions.setdefault(route_key, {})[session_id] = session
+        self._session_owners[session_id] = route_key
 
         try:
             await session.send(
@@ -333,27 +416,27 @@ class WebSocketBridge:
                 )
             )
         except Exception:
-            self._unregister_session(agent_id, session_id, session)
+            self._unregister_session(route_key, session_id, session)
             await session.close(reason="open_failed")
             raise
         return session
 
     def _unregister_session(
         self,
-        agent_id: str,
+        route_key: str,
         session_id: str,
         session: WebSocketAgentSession | None = None,
     ) -> None:
-        agent_map = self._sessions.get(agent_id)
+        agent_map = self._sessions.get(route_key)
         if agent_map is not None:
             current = agent_map.get(session_id)
             if session is None or current is session:
                 agent_map.pop(session_id, None)
                 if not agent_map:
-                    self._sessions.pop(agent_id, None)
-                if self._session_owners.get(session_id) == agent_id:
+                    self._sessions.pop(route_key, None)
+                if self._session_owners.get(session_id) == route_key:
                     self._session_owners.pop(session_id, None)
-        elif session is None and self._session_owners.get(session_id) == agent_id:
+        elif session is None and self._session_owners.get(session_id) == route_key:
             self._session_owners.pop(session_id, None)
 
     async def _close_ws_safely(
@@ -398,13 +481,13 @@ class WebSocketBridge:
             conn.heartbeat_task.cancel()
 
         removed = False
-        if self._connections.get(conn.agent_id) is conn:
-            self._connections.pop(conn.agent_id, None)
+        if self._connections.get(conn.route_key) is conn:
+            self._connections.pop(conn.route_key, None)
             removed = True
 
         if notify_sessions and removed and not conn.disconnect_notified:
             conn.disconnect_notified = True
-            for sess in list(self._sessions.get(conn.agent_id, {}).values()):
+            for sess in list(self._sessions.get(conn.route_key, {}).values()):
                 await sess.mark_disconnected()
 
         await self._close_ws_safely(conn, code=code, reason=reason, timeout_s=close_timeout_s)
@@ -499,11 +582,14 @@ class WebSocketBridge:
                 conn.agent_id, f"WebSocket send failed: {send_err}"
             ) from send_err
 
-    async def _send_to_agent(self, agent_id: str, payload: dict[str, Any]) -> None:
-        conn = self._connections.get(agent_id)
+    async def _send_to_route(self, route_key: str, payload: dict[str, Any]) -> None:
+        conn = self._connections.get(route_key)
         if conn is None or conn.closed:
-            raise AgentUnavailable(agent_id, "Agent connection is offline")
+            raise AgentUnavailable(route_key, "Agent connection is offline")
         await self._send_raw(conn, payload)
+
+    async def _send_to_agent(self, agent_id: str, payload: dict[str, Any]) -> None:
+        await self._send_to_route(agent_id, payload)
 
     async def _send_error(
         self,
@@ -521,7 +607,7 @@ class WebSocketBridge:
             and len(session_id) <= MAX_ID_LENGTH
             else "unknown"
         )
-        target_session = self._sessions.get(conn.agent_id, {}).get(safe_sid)
+        target_session = self._sessions.get(conn.route_key, {}).get(safe_sid)
         seq = target_session.next_outbound_seq() if target_session is not None else err_seq.next()
         await self._send_raw(
             conn,
@@ -577,8 +663,8 @@ class WebSocketBridge:
             return
 
     async def _resume_existing_sessions(self, conn: _AgentConnection) -> None:
-        """Resume any sessions waiting for this `agent_id` to reconnect."""
-        waiting = list(self._sessions.get(conn.agent_id, {}).values())
+        """Resume any sessions waiting for this `route_key` to reconnect."""
+        waiting = list(self._sessions.get(conn.route_key, {}).values())
         for session in waiting:
             if conn.closed:
                 break
@@ -606,23 +692,28 @@ class WebSocketBridge:
             except Exception as exc:
                 logger.warning(f"Failed to resume session {session.session_id}: {exc}")
 
-    async def _authenticate_ws(self, auth_header: str | None) -> tuple[str | None, str | None]:
+    async def _authenticate_ws(
+        self, auth_header: str | None
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return `(bound_agent_id, key_id, owner_scope)` for an inbound `/ws/agent` token."""
         verify_rec = getattr(self._key_manager, "verify_bearer_record_async", None)
         if verify_rec is not None:
             rec = await verify_rec(auth_header, required_scope="agent_ws")
             if rec is None:
-                return None, None
-            return rec.agent_id, getattr(rec, "key_id", None)
+                return None, None, None
+            raw_owner = getattr(rec, "owner_id", None)
+            owner_scope = f"user:{raw_owner}" if raw_owner else None
+            return rec.agent_id, getattr(rec, "key_id", None), owner_scope
 
         verify_async = getattr(self._key_manager, "verify_bearer_async", None)
         if verify_async is not None:
-            return await verify_async(auth_header), None
-        return self._key_manager.verify_bearer(auth_header), None
+            return await verify_async(auth_header), None, None
+        return self._key_manager.verify_bearer(auth_header), None, None
 
     async def handle_websocket(self, websocket: WebSocket) -> None:
         """FastAPI WebSocket handler for `/ws/agent`."""
         auth_header = websocket.headers.get("authorization")
-        bound_agent_id, bound_key_id = await self._authenticate_ws(auth_header)
+        bound_agent_id, bound_key_id, bound_owner_id = await self._authenticate_ws(auth_header)
         if bound_agent_id is None:
             with contextlib.suppress(WebSocketDisconnect, RuntimeError, Exception):
                 await websocket.close(code=4401, reason="Invalid or revoked bearer token")
@@ -689,7 +780,17 @@ class WebSocketBridge:
             await self._safe_reject(websocket, rej, code=4400, reason="Expected agent.hello")
             return
 
-        if hello.agent_id != bound_agent_id:
+        if bound_agent_id == USER_KEY_AGENT_WILDCARD:
+            try:
+                resolved_agent_id = validate_agent_id(hello.agent_id)
+            except ValueError as exc:
+                rej = AgentRejected(
+                    code="invalid_hello",
+                    message=str(exc)[:MAX_CONTROL_MESSAGE_LENGTH],
+                )
+                await self._safe_reject(websocket, rej, code=4400, reason="Invalid agent_id")
+                return
+        elif hello.agent_id != bound_agent_id:
             rej = AgentRejected(
                 code="agent_id_mismatch",
                 message=(
@@ -698,6 +799,10 @@ class WebSocketBridge:
             )
             await self._safe_reject(websocket, rej, code=4403, reason="Agent ID mismatch")
             return
+        else:
+            resolved_agent_id = bound_agent_id
+
+        route_key = self._route_key(resolved_agent_id, bound_owner_id)
 
         if hello.v not in SUPPORTED_PROTOCOL_VERSIONS:
             rej = AgentRejected(
@@ -712,15 +817,15 @@ class WebSocketBridge:
             )
             return
 
-        # 2. Enforce 1 active connection per agent_id under per-agent lock, swapping atomically
+        # 2. Enforce 1 active connection per route_key under per-route lock, swapping atomically
         stale_to_close: _AgentConnection | None = None
         duplicate_rej: AgentRejected | None = None
         conn: _AgentConnection | None = None
-        async with self._get_agent_lock(bound_agent_id):
-            existing = self._connections.get(bound_agent_id)
+        async with self._get_agent_lock(route_key):
+            existing = self._connections.get(route_key)
             if existing is not None and not existing.closed:
                 if (time.monotonic() - existing.last_pong_at) > self._cfg.heartbeat_timeout_s:
-                    logger.warning(f"Evicting stale connection for '{bound_agent_id}' on new hello")
+                    logger.warning(f"Evicting stale connection for '{route_key}' on new hello")
                     existing.closed = True
                     if existing.heartbeat_task is not None and not existing.heartbeat_task.done():
                         existing.heartbeat_task.cancel()
@@ -730,18 +835,20 @@ class WebSocketBridge:
                         code="already_connected",
                         message=(
                             f"An active instance ('{existing.instance_id}') is already connected "
-                            f"for agent_id='{bound_agent_id}'"
+                            f"for agent_id='{resolved_agent_id}'"
                         ),
                     )
             if duplicate_rej is None:
                 conn = _AgentConnection(
-                    agent_id=bound_agent_id,
+                    agent_id=resolved_agent_id,
+                    route_key=route_key,
+                    owner_id=bound_owner_id,
                     instance_id=hello.instance_id,
                     protocol_version=hello.v,
                     websocket=websocket,
                     key_id=bound_key_id,
                 )
-                self._connections[bound_agent_id] = conn
+                self._connections[route_key] = conn
 
         if duplicate_rej is not None:
             await self._safe_reject(
@@ -752,7 +859,7 @@ class WebSocketBridge:
         assert conn is not None
 
         if stale_to_close is not None:
-            for sess in list(self._sessions.get(bound_agent_id, {}).values()):
+            for sess in list(self._sessions.get(route_key, {}).values()):
                 if sess.is_connected:
                     await sess.mark_disconnected()
             await self._close_ws_safely(
@@ -922,9 +1029,9 @@ class WebSocketBridge:
 
                 # Strict isolation: agent may only emit events for its own active sessions
                 owner = self._session_owners.get(event.session_id)
-                if event.agent_id != conn.agent_id or owner != conn.agent_id:
+                if event.agent_id != conn.agent_id or owner != conn.route_key:
                     logger.warning(
-                        f"Isolation violation: agent '{conn.agent_id}' attempted to send "
+                        f"Isolation violation: agent '{conn.route_key}' attempted to send "
                         f"'{event.type}' for session '{event.session_id}' (owner='{owner}')"
                     )
                     await self._send_error(
@@ -936,13 +1043,13 @@ class WebSocketBridge:
                     )
                     continue
 
-                target_session = self._sessions.get(conn.agent_id, {}).get(event.session_id)
+                target_session = self._sessions.get(conn.route_key, {}).get(event.session_id)
                 if target_session is not None:
                     validation_err = target_session.validate_inbound(event)
                     if validation_err is not None:
                         logger.warning(
                             f"Rejected out-of-order/duplicate event from agent "
-                            f"'{conn.agent_id}': {validation_err}"
+                            f"'{conn.route_key}': {validation_err}"
                         )
                         await self._send_error(
                             conn,
@@ -954,19 +1061,19 @@ class WebSocketBridge:
                         continue
                     await target_session.deliver_from_agent(event)
         except WebSocketDisconnect:
-            logger.warning(f"Agent disconnected: agent_id={conn.agent_id}")
+            logger.warning(f"Agent disconnected: agent_id={conn.route_key}")
         except AgentUnavailable:
-            logger.warning(f"Agent connection closed during send: agent_id={conn.agent_id}")
+            logger.warning(f"Agent connection closed during send: agent_id={conn.route_key}")
         except Exception as exc:
-            logger.warning(f"Agent WebSocket error ({conn.agent_id}): {exc}")
+            logger.warning(f"Agent WebSocket error ({conn.route_key}): {exc}")
         finally:
             conn.closed = True
             if conn.heartbeat_task is not None and not conn.heartbeat_task.done():
                 conn.heartbeat_task.cancel()
-            if self._connections.get(conn.agent_id) is conn:
-                self._connections.pop(conn.agent_id, None)
+            if self._connections.get(conn.route_key) is conn:
+                self._connections.pop(conn.route_key, None)
                 if not conn.disconnect_notified:
                     conn.disconnect_notified = True
                     # Notify active sessions so they cancel in-flight turn & wait up to 10s
-                    for sess in list(self._sessions.get(conn.agent_id, {}).values()):
+                    for sess in list(self._sessions.get(conn.route_key, {}).values()):
                         await sess.mark_disconnected()

@@ -25,6 +25,7 @@ class SessionRecord(BaseModel):
     agent_id: str
     client_id: str = "anonymous"
     owner_id: str | None = None
+    allow_inprocess_fallback: bool = True
     created_at: datetime = Field(default_factory=_utc_now)
     updated_at: datetime = Field(default_factory=_utc_now)
     status: Literal["active", "ended"] = "active"

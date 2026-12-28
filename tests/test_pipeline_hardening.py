@@ -1637,3 +1637,37 @@ async def test_interview_and_faq_agents_scoring_advance_cap_ttl_and_interrupt() 
     assert faq.evict_expired_sessions() == 1
     assert "faq-h" not in faq._history  # noqa: SLF001
     await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_nvidia_tts_setup_config_timeout_does_not_block_and_fails_over():
+    """Timeout in GetRivaSynthesisConfig setup must not block; run_tts pushes permanent error."""
+    from types import SimpleNamespace
+
+    from voice_gateway.providers.nvidia import ResilientNvidiaTTSService
+
+    svc = ResilientNvidiaTTSService(api_key="nv-test", setup_timeout_s=0.1)
+
+    def _hanging_config(*_args, **_kwargs):
+        raise TimeoutError("Deadline Exceeded")
+
+    svc._service = SimpleNamespace(  # noqa: SLF001
+        auth=SimpleNamespace(get_auth_metadata=lambda: []),
+        stub=SimpleNamespace(GetRivaSynthesisConfig=_hanging_config),
+    )
+    cfg = await svc._create_synthesis_config()  # noqa: SLF001
+    assert cfg is None
+    assert svc._startup_config_error is not None  # noqa: SLF001
+
+    pushed: list[tuple] = []
+
+    async def _fake_push_error(
+        error_msg="", exception=None, category=None, force_treat_as_permanent=False
+    ):
+        pushed.append((error_msg, exception, category, force_treat_as_permanent))
+
+    svc.push_error = _fake_push_error  # type: ignore[method-assign]
+    frames = [f async for f in svc.run_tts("Hello", "ctx-1")]
+    assert frames == []
+    assert len(pushed) == 1
+    assert pushed[0][3] is True

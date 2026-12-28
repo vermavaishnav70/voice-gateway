@@ -6,6 +6,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Advisory lock key used to serialize DDL initialization across rolling deploys.
 _SCHEMA_ADVISORY_LOCK_KEY = 7860202601
@@ -76,6 +77,7 @@ class ApiKeyRecord:
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "key_id": self.key_id,
+            "name": self.label,
             "agent_id": self.agent_id,
             "owner_id": self.owner_id,
             "label": self.label,
@@ -137,12 +139,14 @@ class MemoryAuthStore:
     async def ping(self) -> None:
         return None
 
-    async def create_user(self, email: str, password_hash: str) -> UserRecord:
+    async def create_user(
+        self, email: str, password_hash: str, *, user_id: str | None = None
+    ) -> UserRecord:
         norm = email.strip().lower()
         if norm in self._users_by_email:
             raise DuplicateEmailError("An account with this email already exists")
         rec = UserRecord(
-            user_id=f"usr_{secrets.token_hex(16)}",
+            user_id=user_id or f"usr_{secrets.token_hex(16)}",
             email=norm,
             password_hash=password_hash,
             created_at=datetime.now(UTC),
@@ -249,6 +253,31 @@ class MemoryAuthStore:
         return True
 
 
+def _prepare_asyncpg_pool_kwargs(dsn: str) -> dict[str, Any]:
+    """Normalize Neon/Supabase DSNs and disable prepared-statement cache on poolers."""
+    parts = urlsplit(dsn)
+    host = (parts.hostname or "").lower()
+    is_pooler = "-pooler." in host or "pooler.supabase.com" in host or parts.port == 6543
+
+    query_items = parse_qsl(parts.query, keep_blank_values=True)
+    # asyncpg 0.30 does not accept libpq's channel_binding parameter in DSNs
+    filtered = [(k, v) for k, v in query_items if k.lower() != "channel_binding"]
+    clean_dsn = urlunsplit(parts._replace(query=urlencode(filtered)))
+
+    kwargs: dict[str, Any] = {
+        "dsn": clean_dsn,
+        "min_size": 1,
+        "max_size": 15,
+        "timeout": 10,
+        "command_timeout": 10,
+        "max_inactive_connection_lifetime": 300,
+    }
+    if is_pooler:
+        # PgBouncer transaction mode (Neon pooler / Supabase :6543) breaks cached statements
+        kwargs["statement_cache_size"] = 0
+    return kwargs
+
+
 class PostgresAuthStore:
     """Postgres-backed AuthStore using asyncpg connection pooling."""
 
@@ -266,20 +295,10 @@ class PostgresAuthStore:
         if self._pool is None:
             import asyncpg
 
-            self._pool = await asyncpg.create_pool(
-                dsn=self._dsn,
-                min_size=1,
-                max_size=15,
-                timeout=10,
-                command_timeout=10,
-                max_inactive_connection_lifetime=300,
-            )
-        async with self._require_pool().acquire() as conn:
-            await conn.execute("SELECT pg_advisory_lock($1)", _SCHEMA_ADVISORY_LOCK_KEY)
-            try:
-                await conn.execute(SCHEMA_SQL)
-            finally:
-                await conn.execute("SELECT pg_advisory_unlock($1)", _SCHEMA_ADVISORY_LOCK_KEY)
+            self._pool = await asyncpg.create_pool(**_prepare_asyncpg_pool_kwargs(self._dsn))
+        async with self._require_pool().acquire() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _SCHEMA_ADVISORY_LOCK_KEY)
+            await conn.execute(SCHEMA_SQL)
 
     async def close(self) -> None:
         if self._pool is not None and self._owns_pool:
@@ -321,10 +340,12 @@ class PostgresAuthStore:
             revoked_at=row["revoked_at"],
         )
 
-    async def create_user(self, email: str, password_hash: str) -> UserRecord:
+    async def create_user(
+        self, email: str, password_hash: str, *, user_id: str | None = None
+    ) -> UserRecord:
         pool = self._require_pool()
         norm = email.strip().lower()
-        user_id = f"usr_{secrets.token_hex(16)}"
+        resolved_user_id = user_id or f"usr_{secrets.token_hex(16)}"
         now = datetime.now(UTC)
         async with pool.acquire() as conn:
             try:
@@ -334,7 +355,7 @@ class PostgresAuthStore:
                     VALUES ($1, $2, $3, $4)
                     RETURNING user_id, email, password_hash, created_at
                     """,
-                    user_id,
+                    resolved_user_id,
                     norm,
                     password_hash,
                     now,

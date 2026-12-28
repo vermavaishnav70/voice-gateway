@@ -9,7 +9,7 @@ description = "Model- and agent-agnostic voice gateway built on Pipecat 1.17"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "pipecat-ai[google,nvidia,webrtc,silero,redis,runner]==1.17.0",
+    "pipecat-ai[google,nvidia,deepgram,webrtc,silero,redis,runner]==1.17.0",
     "google-genai==3.6.1",
     "fastapi==0.165.0",
     "uvicorn==0.55.0",

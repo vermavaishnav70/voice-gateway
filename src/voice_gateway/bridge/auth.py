@@ -15,7 +15,8 @@ from voice_gateway.auth.store import ApiKeyRecord, AuthStore
 AgentKeyRecord = ApiKeyRecord
 
 AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
-VALID_KEY_SCOPES = frozenset({"session", "agent_ws"})
+USER_KEY_AGENT_WILDCARD = "*"
+VALID_KEY_SCOPES = frozenset({"user", "session", "agent_ws"})
 
 
 class KeyAlreadyRevokedError(Exception):
@@ -33,13 +34,15 @@ def validate_agent_id(agent_id: str) -> str:
 
 def _validate_scope(scope: str) -> str:
     if scope not in VALID_KEY_SCOPES:
-        raise ValueError(f"Invalid key scope '{scope}' (expected 'session' or 'agent_ws')")
+        raise ValueError(f"Invalid key scope '{scope}' (expected 'user', 'session', or 'agent_ws')")
     return scope
 
 
 def _scope_satisfies(key_scope: str, required_scope: str | None) -> bool:
     if required_scope is None:
         return True
+    if key_scope == "user":
+        return required_scope in ("user", "session", "agent_ws")
     if required_scope == "session":
         return key_scope in ("session", "agent_ws")
     if required_scope == "agent_ws":
@@ -138,9 +141,13 @@ class AgentKeyManager:
         *,
         owner_id: str | None = None,
         label: str = "",
-        scope: str = "session",
+        scope: str = "user",
+        allow_wildcard: bool = False,
     ) -> ApiKeyRecord:
-        clean_agent = validate_agent_id(agent_id)
+        if allow_wildcard and agent_id == USER_KEY_AGENT_WILDCARD:
+            clean_agent = USER_KEY_AGENT_WILDCARD
+        else:
+            clean_agent = validate_agent_id(agent_id)
         if not raw_key:
             raise ValueError("key must be non-empty")
         clean_scope = _validate_scope(scope)
@@ -277,6 +284,29 @@ class AgentKeyManager:
         self._records[rec.key_id] = rec
         return raw_key, rec
 
+    async def issue_user_key_async(
+        self,
+        *,
+        owner_id: str,
+        name: str = "",
+    ) -> tuple[str, ApiKeyRecord]:
+        """Issue a plain user-owned API key (not tied to a single agent_id)."""
+        if not owner_id or not owner_id.strip():
+            raise ValueError("owner_id must be non-empty")
+        raw_key = f"vgk_{secrets.token_urlsafe(32)}"
+        rec = self._build_record(
+            USER_KEY_AGENT_WILDCARD,
+            raw_key,
+            owner_id=owner_id.strip(),
+            label=name.strip(),
+            scope="user",
+            allow_wildcard=True,
+        )
+        if self._store is not None:
+            await self._store.save_key(rec)
+        self._records[rec.key_id] = rec
+        return raw_key, rec
+
     async def rotate_agent_key_async(self, agent_id: str) -> tuple[str, ApiKeyRecord]:
         """Admin-level rotate by agent_id (/api/admin/keys/{agent_id}/rotate)."""
         return await self.issue_key_async(
@@ -305,13 +335,19 @@ class AgentKeyManager:
         if existing.revoked:
             raise KeyAlreadyRevokedError("Cannot rotate an already-revoked API key")
 
-        raw_key = f"vgk_{existing.agent_id}_{secrets.token_urlsafe(32)}"
+        is_user_key = existing.agent_id == USER_KEY_AGENT_WILDCARD
+        raw_key = (
+            f"vgk_{secrets.token_urlsafe(32)}"
+            if is_user_key
+            else f"vgk_{existing.agent_id}_{secrets.token_urlsafe(32)}"
+        )
         new_rec = self._build_record(
             existing.agent_id,
             raw_key,
             owner_id=existing.owner_id,
             label=existing.label,
             scope=existing.scope,
+            allow_wildcard=is_user_key,
         )
 
         # Persist atomically to AuthStore BEFORE mutating in-memory cache.
