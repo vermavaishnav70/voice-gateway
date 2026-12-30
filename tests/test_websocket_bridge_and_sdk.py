@@ -14,8 +14,6 @@ import pytest
 import uvicorn
 import websockets
 
-from voice_gateway.agents.faq import FAQAgent
-from voice_gateway.agents.interview import InterviewPanelAgent
 from voice_gateway.app import create_app
 from voice_gateway.bridge.handler import AgentHandler, TurnContext
 from voice_gateway.config import BridgeConfig, GatewayConfig, LimitsConfig, Secrets
@@ -27,6 +25,14 @@ from voice_gateway.contract.events import (
     TranscriptFinal,
 )
 from voice_gateway.sdk.client import AgentClient
+
+
+class _StubRemoteAgent(AgentHandler):
+    def __init__(self, agent_id: str) -> None:
+        self.agent_id = agent_id
+
+    async def on_turn(self, ctx: TurnContext, event: TranscriptFinal) -> AsyncIterator[str]:
+        yield f"{self.agent_id}: {event.text}"
 
 
 def _free_port() -> int:
@@ -97,7 +103,9 @@ async def test_ws_handshake_auth_version_and_duplicate_rejection() -> None:
             assert reply.code == "unsupported_version"
 
         # 4. Connect valid SDK client for FAQ
-        sdk1 = AgentClient(gateway_url=ws_url, api_key="key-faq", handler=FAQAgent())
+        sdk1 = AgentClient(
+            gateway_url=ws_url, api_key="key-faq", handler=_StubRemoteAgent("faq")
+        )
         t1 = asyncio.create_task(sdk1.run_forever())
         assert await sdk1.wait_connected(timeout_s=3.0)
 
@@ -118,7 +126,9 @@ async def test_ws_handshake_auth_version_and_duplicate_rejection() -> None:
 async def test_ws_session_isolation_and_cross_session_block() -> None:
     async with _running_gateway() as (app, _http_url, ws_url):
         # Connect FAQ via SDK and Interview via raw WS so we can try a spoofing attack
-        faq_sdk = AgentClient(gateway_url=ws_url, api_key="key-faq", handler=FAQAgent())
+        faq_sdk = AgentClient(
+            gateway_url=ws_url, api_key="key-faq", handler=_StubRemoteAgent("faq")
+        )
         t_faq = asyncio.create_task(faq_sdk.run_forever())
         assert await faq_sdk.wait_connected(timeout_s=3.0)
 
@@ -156,10 +166,10 @@ async def test_ws_session_isolation_and_cross_session_block() -> None:
             return " ".join(parts)
 
         ans_a, ans_b = await asyncio.gather(_collect_turn(s1), _collect_turn(s2))
-        assert "Monday through Friday" in ans_a
-        assert "49 dollars" not in ans_a
-        assert "49 dollars" in ans_b
-        assert "Monday through Friday" not in ans_b
+        assert "support hours" in ans_a
+        assert "pricing plan" not in ans_a
+        assert "pricing plan" in ans_b
+        assert "support hours" not in ans_b
 
         # Rogue `interview` agent attempts to inject a `speak` into `sess-A` (owned by `faq`)
         async with websockets.connect(
@@ -289,7 +299,7 @@ async def test_ws_heartbeat_evicts_dead_connection_allowing_restart() -> None:
         sdk = AgentClient(
             gateway_url=ws_url,
             api_key="key-interview",
-            handler=InterviewPanelAgent(),
+            handler=_StubRemoteAgent("interview"),
         )
         t = asyncio.create_task(sdk.run_forever())
         assert await sdk.wait_connected(timeout_s=2.0)

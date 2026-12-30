@@ -113,6 +113,19 @@ class ResilientDeepgramTTSService(DeepgramTTSService):
             await gen.aclose()
 
 
+def _resolve_deepgram_base_url(spec_url: str, env_url: str | None) -> str | None:
+    raw = (spec_url or env_url or "").strip().rstrip("/")
+    if not raw:
+        return None
+    if raw.startswith("https://"):
+        return "wss://" + raw[len("https://") :]
+    if raw.startswith("http://"):
+        return "ws://" + raw[len("http://") :]
+    if "://" not in raw:
+        return f"wss://{raw}"
+    return raw
+
+
 def build_deepgram_stt(spec: STTProviderSpec, secrets: Secrets) -> DeepgramSTTService:
     if not secrets.deepgram_api_key:
         raise ValueError("DEEPGRAM_API_KEY must be set in environment / .env for Deepgram STT")
@@ -138,8 +151,9 @@ def build_deepgram_stt(spec: STTProviderSpec, secrets: Secrets) -> DeepgramSTTSe
         "api_key": secrets.deepgram_api_key.get_secret_value(),
         "settings": DeepgramSTTService.Settings(**settings_kwargs),
     }
-    if spec.deepgram_base_url.strip():
-        init_kwargs["base_url"] = spec.deepgram_base_url.strip()
+    base_url = _resolve_deepgram_base_url(spec.deepgram_base_url, secrets.deepgram_base_url)
+    if base_url:
+        init_kwargs["base_url"] = base_url
 
     return ResilientDeepgramSTTService(**init_kwargs)
 
@@ -154,7 +168,8 @@ def build_deepgram_tts(spec: TTSProviderSpec, secrets: Secrets) -> DeepgramTTSSe
         "sample_rate": spec.sample_rate,
         "settings": DeepgramTTSService.Settings(voice=voice),
     }
-    if spec.deepgram_base_url.strip():
-        init_kwargs["base_url"] = spec.deepgram_base_url.strip()
+    base_url = _resolve_deepgram_base_url(spec.deepgram_base_url, secrets.deepgram_base_url)
+    if base_url:
+        init_kwargs["base_url"] = base_url
 
     return ResilientDeepgramTTSService(**init_kwargs)

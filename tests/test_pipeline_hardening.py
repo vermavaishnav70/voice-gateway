@@ -14,10 +14,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
-from fastapi import FastAPI, Form
-from fastapi.responses import JSONResponse, StreamingResponse
 from loguru import logger
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -53,9 +50,6 @@ from pipecat.workers.runner import WorkerRunner
 from pydantic import SecretStr
 
 from voice_gateway.agents.echo import EchoAgent
-from voice_gateway.agents.faq import UNKNOWN_ANSWER, FAQAgent
-from voice_gateway.agents.interview import InterviewPanelAgent, _score_answer
-from voice_gateway.agents.interview_panel_adapter import MultiAgentInterviewPanelAdapter
 from voice_gateway.bridge.base import AgentUnavailable
 from voice_gateway.bridge.handler import AgentHandler, TurnContext
 from voice_gateway.bridge.inprocess import InProcessBridge
@@ -76,7 +70,6 @@ from voice_gateway.contract.events import (
     ErrorEvent,
     PlaybackFinished,
     SessionEnded,
-    SessionStarted,
     Speak,
     TranscriptFinal,
     UserInterrupted,
@@ -127,7 +120,6 @@ from voice_gateway.providers.nvidia import (
     ResilientNvidiaTTSService,
     _parse_language,
 )
-from voice_gateway.sdk.local_test import LocalTextHarness
 from voice_gateway.session.models import SessionRecord
 from voice_gateway.session.store import MemorySessionStore
 from voice_gateway.tracing.report import load_jsonl
@@ -1238,10 +1230,12 @@ def test_guardrails_negation_markdown_urls_fences_profanity_clear_and_loop() -> 
     assert "leaked" not in guard._turn_reply_parts  # noqa: SLF001
     assert "leaked" not in guard._turn_in_code_fence  # noqa: SLF001
 
-    # Static fallback replies (e.g. FAQ UNKNOWN_ANSWER) do NOT trip loop breaker
+    # Static fallback replies do NOT trip loop breaker
     loop_guard = SessionPolicyGuard(AgentPolicyConfig(max_consecutive_duplicate_replies=2))
     for i in range(4):
-        loop_guard.filter_agent_chunk(f"u{i}", UNKNOWN_ANSWER)
+        loop_guard.filter_agent_chunk(
+            f"u{i}", "Sorry, that took too long to answer. Please try again."
+        )
         assert loop_guard.finalize_agent_turn(f"u{i}") is False
 
 
@@ -1476,167 +1470,6 @@ async def test_bounded_lru_completed_turns_s2s_health_rotation_and_load_jsonl(
     rows = load_jsonl(corrupt_path)
     assert len(rows) == 2
     assert [r["total_e2e_ms"] for r in rows] == [100.0, 200.0]
-
-
-# ── 7. Built-in Agents & MultiAgentInterviewPanelAdapter ─────────────────────
-
-
-@pytest.mark.asyncio
-async def test_interview_panel_adapter_hardening() -> None:
-    fake_panel = FastAPI()
-    attempts = [0]
-
-    @fake_panel.post("/api/sessions", status_code=201)
-    async def create_sess(
-        job_role: str = Form(...),
-        job_description: str = Form(...),
-        difficulty: str = Form(default="medium"),
-        voice_mode: bool = Form(default=False),
-        max_turns: int = Form(default=6),
-    ):
-        return {"session_id": "panel-1"}
-
-    @fake_panel.post("/api/sessions/{sid}/turn")
-    async def panel_turn(sid: str):
-        attempts[0] += 1
-        if attempts[0] == 1:
-            return JSONResponse({"detail": "transient error"}, status_code=503)
-
-        async def gen():
-            # Decimals ("3." + "5") must NOT split mid-token!
-            tokens = [
-                {"type": "token", "content": "Target p95 is 3."},
-                {"type": "token", "content": "5 ms today. "},
-                {"type": "token", "content": "Any questions?"},
-            ]
-            for item in tokens:
-                yield f"data: {json.dumps(item)}\n\n"
-
-        return StreamingResponse(gen(), media_type="text/event-stream")
-
-    now = [10.0]
-    transport = httpx.ASGITransport(app=fake_panel)
-    async with httpx.AsyncClient(transport=transport, base_url="http://panel.local") as client:
-        adapter = MultiAgentInterviewPanelAdapter(
-            http_client=client,
-            session_ttl_s=60.0,
-            clock=lambda: now[0],
-        )
-        # Default timeout is strictly below default gateway turn_timeout_s (15.0s)
-        assert adapter._timeout_s < 15.0  # noqa: SLF001
-
-        # Invalid agent_config (max_turns="not-an-int") must NOT crash on_session_started!
-        await adapter.on_session_started(
-            SessionStarted(
-                agent_id="interview",
-                session_id="s-cfg",
-                seq=1,
-                agent_config={"max_turns": "not-an-int", "job_role": "SRE"},
-            )
-        )
-        assert adapter._sessions["s-cfg"].max_turns == 6  # noqa: SLF001
-
-        # First attempt returns 503 -> must NOT mark turn_id processed so retry succeeds!
-        ctx = TurnContext(agent_id="interview", session_id="s-cfg", turn_id="t-retry")
-        ev = TranscriptFinal(
-            agent_id="interview",
-            session_id="s-cfg",
-            seq=2,
-            turn_id="t-retry",
-            text="hello",
-        )
-        with pytest.raises(httpx.HTTPStatusError):
-            _ = [c async for c in adapter.on_turn(ctx, ev)]
-        assert "t-retry" not in adapter._sessions["s-cfg"].processed_turn_ids  # noqa: SLF001
-
-        # Retry succeeds and preserves decimal "3.5" intact
-        chunks = [c async for c in adapter.on_turn(ctx, ev)]
-        assert chunks == ["Target p95 is 3.5 ms today.", "Any questions?"]
-        assert "t-retry" in adapter._sessions["s-cfg"].processed_turn_ids  # noqa: SLF001
-
-        # on_user_interrupted with mismatched turn_id must NOT clear active pending_turn_id
-        adapter._sessions["s-cfg"].pending_turn_id = "t-active"  # noqa: SLF001
-        await adapter.on_user_interrupted(
-            UserInterrupted(
-                agent_id="interview",
-                session_id="s-cfg",
-                seq=3,
-                turn_id="t-other",
-                heard_text="",
-            )
-        )
-        assert adapter._sessions["s-cfg"].pending_turn_id == "t-active"  # noqa: SLF001
-
-        # Session TTL eviction
-        now[0] = 100.0
-        assert adapter.evict_expired_sessions() == 1
-        assert "s-cfg" not in adapter._sessions  # noqa: SLF001
-
-    # Shared internal client is reused across calls and closed cleanly via aclose()
-    standalone = MultiAgentInterviewPanelAdapter(panel_base_url="http://127.0.0.1:9999")
-    c_a = standalone._get_client()  # noqa: SLF001
-    c_b = standalone._get_client()  # noqa: SLF001
-    assert c_a is c_b
-    await standalone.aclose()
-    assert c_a.is_closed is True
-
-
-@pytest.mark.asyncio
-async def test_interview_and_faq_agents_scoring_advance_cap_ttl_and_interrupt() -> None:
-    # Word-boundary scoring: "wer" must NOT match "answer", "were", or "however"
-    assert _score_answer("my answer were however simple", "wer") == 2
-    assert _score_answer("we measured WER on benchmark", "wer,benchmark") == 4
-
-    now = [100.0]
-    agent = InterviewPanelAgent(chunk_delay_s=0.03, session_ttl_s=60.0, clock=lambda: now[0])
-    await agent.on_session_started(SessionStarted(agent_id="interview", session_id="int-h", seq=1))
-
-    # Cancel BEFORE question chunk (chunk index 1) is yielded -> question_index stays 0!
-    ctx = TurnContext(agent_id="interview", session_id="int-h", turn_id="t-1")
-    ev = TranscriptFinal(
-        agent_id="interview", session_id="int-h", seq=2, turn_id="t-1", text="ready"
-    )
-    yielded: list[str] = []
-    async for chunk in agent.on_turn(ctx, ev):
-        yielded.append(chunk)
-        ctx.cancelled.set()
-    assert len(yielded) == 1
-    state = agent.get_state("int-h")
-    assert state is not None
-    assert state.question_index == 0
-
-    # Mismatched interrupt turn_id does NOT clobber pending_turn_id
-    state.pending_turn_id = "t-active"
-    await agent.on_user_interrupted(
-        UserInterrupted(
-            agent_id="interview", session_id="int-h", seq=3, turn_id="t-stale", heard_text=""
-        )
-    )
-    assert state.pending_turn_id == "t-active"
-
-    # Checkpoint history capped at 40
-    state.history = [{"role": "user", "text": f"m{i}"} for i in range(80)]
-    assert len(state.to_checkpoint()["history"]) == 40
-
-    # TTL eviction cleans up abandoned sessions
-    now[0] = 200.0
-    assert agent.evict_expired_sessions() == 1
-    assert agent.get_state("int-h") is None
-
-    # FAQAgent TTL eviction + pending_turn_id check on on_user_interrupted
-    faq_now = [50.0]
-    faq = FAQAgent(session_ttl_s=30.0, clock=lambda: faq_now[0])
-    harness = LocalTextHarness(faq, session_id="faq-h")
-    await harness.start()
-    faq._pending["faq-h"] = ("t-live", "some text")  # noqa: SLF001
-    await faq.on_user_interrupted(
-        UserInterrupted(agent_id="faq", session_id="faq-h", seq=2, turn_id="t-old", heard_text="")
-    )
-    assert "faq-h" in faq._pending  # noqa: SLF001
-    faq_now[0] = 90.0
-    assert faq.evict_expired_sessions() == 1
-    assert "faq-h" not in faq._history  # noqa: SLF001
-    await harness.close()
 
 
 @pytest.mark.asyncio

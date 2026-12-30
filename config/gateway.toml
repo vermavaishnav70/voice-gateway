@@ -11,35 +11,8 @@ provider = "deepgram"
 model = "nova-3"
 # Language hints (BCP-47) prevent open-world auto-detect hallucinations on short English/Indian-English phrases
 languages = ["en-IN", "en-US"]
-# Up to 1,000 domain terms / acronyms for custom vocabulary biasing
-vocabulary = [
-    "Pipecat",
-    "LangGraph",
-    "WebRTC",
-    "WebSocket",
-    "Redis",
-    "Kubernetes",
-    "PostgreSQL",
-    "voice gateway",
-    "multi-agent",
-    "interview",
-    "interviewer",
-    "marks",
-    "score",
-    "scores",
-    "scoring",
-    "rubric",
-    "feedback",
-    "architecture",
-    "architectural",
-    "tradeoff",
-    "tradeoffs",
-    "latency",
-    "endpointing",
-    "interruption",
-    "backchannel",
-    "guardrails",
-]
+# Optional domain terms / acronyms for STT vocabulary biasing (up to 100 keyterms on Deepgram Nova-3)
+vocabulary = []
 # Rotate Gemini Live STT session proactively before the 10-minute cap, only during silence
 rotate_after_s = 540.0
 # Optional failover chain tried in order when primary fails permanently (Gate 5)
@@ -76,13 +49,13 @@ backchannel_words = [
 ]
 vad_confidence = 0.7
 vad_start_secs = 0.2
-# Allow natural mid-sentence thinking breaths without flushing Gemini STT prematurely
-vad_stop_secs = 1.0
+# Low VAD stop_secs lets SmartTurn + incomplete-utterance guard decide turn end without 1s flat delay
+vad_stop_secs = 0.25
 use_smart_turn = true
-smart_turn_stop_secs = 2.0
+smart_turn_stop_secs = 1.2
 # Hold turn open when user pauses on hesitation starters, modal openers, or trailing conjunctions
 enable_incomplete_utterance_guard = true
-incomplete_hold_secs = 2.2
+incomplete_hold_secs = 1.0
 
 [voice]
 # Gate 7: "cascade" (STT -> agent -> TTS) or "s2s" (Gemini Live speech-to-speech).
@@ -156,14 +129,3 @@ max_consecutive_duplicate_replies = 2
 profanity_action = "pass"
 enable_user_exit_phrases = false
 max_consecutive_duplicate_replies = 0
-
-[agent_policies.interview]
-max_turns = 30
-# Drop stray single-word mic pickups (e.g. "Sarah") while allowing explicit intents ("yes", "no", "ready", "repeat")
-min_user_words = 2
-profanity_action = "warn_and_skip"
-max_profanity_warnings = 2
-enable_user_exit_phrases = true
-strip_markdown = true
-max_reply_chars_per_turn = 900
-max_consecutive_duplicate_replies = 2

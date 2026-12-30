@@ -33,7 +33,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
-from voice_gateway.agents.faq import FAQAgent
+from voice_gateway.agents.echo import EchoAgent
 from voice_gateway.bridge.inprocess import InProcessBridge
 from voice_gateway.bridge.registry import AgentRegistry
 from voice_gateway.config import BridgeConfig
@@ -101,9 +101,9 @@ async def _run_one_session(
     tts_latency_s: float,
 ) -> list[dict]:
     session_id = f"load-sess-{session_idx}"
-    await store.create(SessionRecord(session_id=session_id, agent_id="faq"))
-    agent_session = await bridge.open_session(agent_id="faq", session_id=session_id)
-    tracer = TurnTracer(session_id=session_id, agent_id="faq", output_path=None)
+    await store.create(SessionRecord(session_id=session_id, agent_id="echo"))
+    agent_session = await bridge.open_session(agent_id="echo", session_id=session_id)
+    tracer = TurnTracer(session_id=session_id, agent_id="echo", output_path=None)
     heard_tap = HeardTextTap()
     proc = AgentBridgeProcessor(
         session=agent_session,
@@ -166,9 +166,9 @@ async def _run_one_s2s_session(
     model_latency_s: float,
 ) -> list[dict]:
     session_id = f"load-s2s-{session_idx}"
-    await store.create(SessionRecord(session_id=session_id, agent_id="faq", voice_mode="s2s"))
-    agent_session = await bridge.open_session(agent_id="faq", session_id=session_id)
-    tracer = S2STurnTracer(session_id=session_id, agent_id="faq", output_path=None)
+    await store.create(SessionRecord(session_id=session_id, agent_id="echo", voice_mode="s2s"))
+    agent_session = await bridge.open_session(agent_id="echo", session_id=session_id)
+    tracer = S2STurnTracer(session_id=session_id, agent_id="echo", output_path=None)
     heard_tap = HeardTextTap()
     relay = AgentTurnRelay(
         session=agent_session,
@@ -229,7 +229,7 @@ async def run_benchmark(
     voice_mode: Literal["cascade", "s2s"] = "cascade",
 ) -> dict:
     reg = AgentRegistry()
-    reg.register(FAQAgent())
+    reg.register(EchoAgent())
     bridge = InProcessBridge(reg)
     store = MemorySessionStore()
 

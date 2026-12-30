@@ -844,8 +844,17 @@
         let userSpeechEndAt = null;
         let botSpeaking = false;
         let interruptStartAt = null;
+        let bargeInSpeechStartAt = null;
+        let localBargeInMutedAt = null;
         let lastMeterUpdateAt = 0;
         let lastMeterValue = -1;
+
+        function setRemoteMuted(muted) {
+          if (audioElRef.current) {
+            audioElRef.current.muted = muted;
+          }
+        }
+        setRemoteMuted(false);
 
         function tick() {
           if (audioCtxRef.current !== ctx) return;
@@ -867,7 +876,31 @@
           }
 
           const micActive = micRms > 0.025;
+          const bargeInActive = micRms > 0.035;
           const remActive = remRms > 0.015;
+
+          // Client-side local barge-in mute: mute remote <audio> immediately after
+          // 150ms of sustained user speech while bot is talking (cuts audible barge-in
+          // from ~150-250ms down to <30ms once speech onset confirms).
+          if (botSpeaking && bargeInActive) {
+            if (bargeInSpeechStartAt === null) {
+              bargeInSpeechStartAt = now;
+            } else if (localBargeInMutedAt === null && now - bargeInSpeechStartAt >= 150) {
+              localBargeInMutedAt = now;
+              setRemoteMuted(true);
+            }
+          } else {
+            bargeInSpeechStartAt = null;
+          }
+
+          // Unmute cleanly once server stops bot audio, or after safety fallback if
+          // server backchannel filter kept the bot speaking.
+          if (localBargeInMutedAt !== null) {
+            if (!remActive || (!micActive && now - localBargeInMutedAt >= 1200)) {
+              localBargeInMutedAt = null;
+              setRemoteMuted(false);
+            }
+          }
 
           // Detect user speech end -> first remote audio (true client E2E)
           if (micActive && !userSpeaking) {
@@ -882,6 +915,10 @@
 
           if (remActive && !botSpeaking) {
             botSpeaking = true;
+            if (localBargeInMutedAt !== null) {
+              localBargeInMutedAt = null;
+              setRemoteMuted(false);
+            }
             if (userSpeechEndAt !== null) {
               const e2e = now - userSpeechEndAt;
               if (e2e > 50 && e2e < 20000) {
@@ -892,6 +929,10 @@
             }
           } else if (!remActive && botSpeaking) {
             botSpeaking = false;
+            if (localBargeInMutedAt !== null) {
+              localBargeInMutedAt = null;
+              setRemoteMuted(false);
+            }
             if (interruptStartAt !== null) {
               const delta = now - interruptStartAt;
               if (delta >= 0 && delta < 5000) {
@@ -1305,7 +1346,7 @@
             signal.removeEventListener("abort", finish);
             resolve();
           };
-          const timeout = setTimeout(finish, 2500);
+          const timeout = setTimeout(finish, 250);
           signal.addEventListener("abort", finish, { once: true });
           localPc.onicegatheringstatechange = () => {
             if (localPc.iceGatheringState === "complete") {
@@ -1974,7 +2015,7 @@
               h(
                 "p",
                 { className: "keys-sub" },
-                "Built-in agents (echo, faq, interview) are for the Demo Console tab only. Use your API key to plug in your own agent over /ws/agent and start voice sessions privately under your account."
+                "Built-in agent (echo) is for the Demo Console tab only. Use your API key to plug in your own agent over /ws/agent and start voice sessions privately under your account."
               ),
               snippetCopyError &&
                 h("div", { className: "error-banner", role: "alert" }, snippetCopyError),

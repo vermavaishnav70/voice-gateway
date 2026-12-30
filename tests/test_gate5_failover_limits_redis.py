@@ -229,7 +229,7 @@ async def test_http_session_access_limits_and_admin_key_rotation() -> None:
             "/api/sessions", json={"agent_id": "echo", "client_id": "A"}, headers=admin_hdr
         )
         r2 = await client.post(
-            "/api/sessions", json={"agent_id": "faq", "client_id": "A"}, headers=admin_hdr
+            "/api/sessions", json={"agent_id": "echo", "client_id": "A"}, headers=admin_hdr
         )
         assert r1.status_code == 201 and r2.status_code == 201
         s1 = r1.json()
@@ -243,7 +243,7 @@ async def test_http_session_access_limits_and_admin_key_rotation() -> None:
 
         # Client B can take the 3rd global slot, 4th global hits max_concurrent_sessions
         r4 = await client.post(
-            "/api/sessions", json={"agent_id": "interview", "client_id": "B"}, headers=admin_hdr
+            "/api/sessions", json={"agent_id": "echo", "client_id": "B"}, headers=admin_hdr
         )
         assert r4.status_code == 201
         r5 = await client.post(

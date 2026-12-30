@@ -64,6 +64,7 @@ from voice_gateway.pipeline.backchannel import (
     InterruptionOverrideUserTurnStartStrategy,
 )
 from voice_gateway.pipeline.heard_text import HeardTextTap
+from voice_gateway.pipeline.silence_trim import LeadingSilenceTrimmerProcessor
 from voice_gateway.pipeline.turn_stop import (
     IncompleteUtteranceStopStrategy,
     SilentVADUserTurnStartStrategy,
@@ -430,6 +431,7 @@ def build_voice_pipeline(
             aggregators.user(),
             agent_processor,
             tts,
+            LeadingSilenceTrimmerProcessor(),
             transport.output(),
             aggregators.assistant(),
             heard_tap,

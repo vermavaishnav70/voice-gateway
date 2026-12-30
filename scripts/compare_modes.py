@@ -33,8 +33,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
-from voice_gateway.agents.faq import FAQAgent
-from voice_gateway.agents.interview import InterviewPanelAgent
+from voice_gateway.agents.echo import EchoAgent
 from voice_gateway.bridge.inprocess import InProcessBridge
 from voice_gateway.bridge.registry import AgentRegistry
 from voice_gateway.config import BridgeConfig
@@ -48,19 +47,11 @@ from voice_gateway.tracing.report import format_report, summarize_records
 from voice_gateway.tracing.turn_tracer import TurnTracer
 
 CONVERSATIONS: dict[str, list[str]] = {
-    "faq": [
+    "echo": [
         "What are your support hours?",
         "How much does the Pro pricing plan cost?",
         "How does provider failover work?",
         "Can you book me a flight to Paris?",
-    ],
-    "interview": [
-        "Hello, I am ready to start the interview.",
-        (
-            "I decoupled the voice gateway from the agents using a versioned "
-            "WebSocket contract and bounded queues."
-        ),
-        "I used Redis for session checkpoints so sessions recover cleanly after a gateway restart.",
     ],
 }
 
@@ -125,8 +116,7 @@ async def _run_cascade_conversation(
     tts_latency_s: float = 0.02,
 ) -> ModeRun:
     reg = AgentRegistry()
-    reg.register(FAQAgent())
-    reg.register(InterviewPanelAgent())
+    reg.register(EchoAgent())
     bridge = InProcessBridge(reg)
     store = MemorySessionStore()
 
@@ -200,8 +190,7 @@ async def _run_s2s_conversation(
     model_latency_s: float = 0.02,
 ) -> ModeRun:
     reg = AgentRegistry()
-    reg.register(FAQAgent())
-    reg.register(InterviewPanelAgent())
+    reg.register(EchoAgent())
     bridge = InProcessBridge(reg)
     store = MemorySessionStore()
 
@@ -311,7 +300,7 @@ async def _amain() -> None:
     args = parser.parse_args()
 
     result = await run_comparison(args.provider_latency_ms / 1000.0)
-    print("\n=== Gate 7 Comparison: Same Conversations (FAQ + Interview) ===")
+    print("\n=== Gate 7 Comparison: Same Conversations (Echo) ===")
     parity_failed = False
     for agent_id, stats in result["parity_by_agent"].items():
         if not stats.get("parity_ok", False):

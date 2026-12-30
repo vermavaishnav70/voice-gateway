@@ -145,11 +145,11 @@ class TurnTakingConfig(BaseModel):
     )
     vad_confidence: float = 0.7
     vad_start_secs: float = 0.2
-    vad_stop_secs: float = 1.0
+    vad_stop_secs: float = 0.25
     use_smart_turn: bool = True
-    smart_turn_stop_secs: float = 2.0
+    smart_turn_stop_secs: float = 1.2
     enable_incomplete_utterance_guard: bool = True
-    incomplete_hold_secs: float = 2.2
+    incomplete_hold_secs: float = 1.0
 
 
 VoiceMode = Literal["cascade", "s2s"]
@@ -319,6 +319,7 @@ class Secrets(BaseSettings):
     )
 
     deepgram_api_key: SecretStr | None = Field(default=None, alias="DEEPGRAM_API_KEY")
+    deepgram_base_url: str | None = Field(default=None, alias="DEEPGRAM_BASE_URL")
     google_api_key: SecretStr | None = Field(default=None, alias="GOOGLE_API_KEY")
     nvidia_api_key: SecretStr | None = Field(default=None, alias="NVIDIA_API_KEY")
     redis_url: str | None = Field(default=None, alias="GATEWAY_REDIS_URL")

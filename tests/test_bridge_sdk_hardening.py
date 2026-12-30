@@ -22,7 +22,6 @@ import websockets
 from pydantic import ValidationError
 
 from voice_gateway.agents.echo import EchoAgent
-from voice_gateway.agents.faq import FAQAgent
 from voice_gateway.app import create_app
 from voice_gateway.bridge.auth import AgentKeyManager
 from voice_gateway.bridge.base import AgentUnavailable
@@ -595,6 +594,13 @@ async def test_ws_malformed_frames_binary_oversized_and_spoofed_disconnect() -> 
             await sess.close()
 
 
+class _StubFAQAgent(AgentHandler):
+    agent_id: ClassVar[str] = "faq"
+
+    async def on_turn(self, ctx: TurnContext, event: TranscriptFinal) -> AsyncIterator[str]:
+        yield f"faq:{event.text}"
+
+
 @pytest.mark.asyncio
 async def test_ws_disconnect_by_key_id_scope_enforcement_and_shutdown() -> None:
     @dataclass
@@ -634,7 +640,7 @@ async def test_ws_disconnect_by_key_id_scope_enforcement_and_shutdown() -> None:
         assert "agent_ws" in km.seen_scopes
 
         # Connect SDK with valid agent_ws key
-        sdk = AgentClient(gateway_url=ws_url, api_key="ws-key-1", handler=FAQAgent())
+        sdk = AgentClient(gateway_url=ws_url, api_key="ws-key-1", handler=_StubFAQAgent())
         t_sdk = asyncio.create_task(sdk.run_forever())
         assert await sdk.wait_connected(timeout_s=3.0)
         assert ws_bridge._connections["faq"].key_id == "kid_faq_1"
@@ -831,7 +837,7 @@ async def test_sdk_fatal_403_stops_retrying_and_sets_last_rejection() -> None:
         sdk = AgentClient(
             gateway_url=ws_url,
             api_key="invalid-secret-key",
-            handler=FAQAgent(),
+            handler=_StubFAQAgent(),
             reconnect_initial_s=0.05,
         )
         # Must terminate quickly on HTTP 403 without infinite retries
@@ -843,7 +849,7 @@ async def test_sdk_fatal_403_stops_retrying_and_sets_last_rejection() -> None:
 @pytest.mark.asyncio
 async def test_sdk_already_connected_backs_off_without_resetting() -> None:
     async with _running_gateway() as (_app, _http_url, ws_url):
-        sdk1 = AgentClient(gateway_url=ws_url, api_key="key-faq", handler=FAQAgent())
+        sdk1 = AgentClient(gateway_url=ws_url, api_key="key-faq", handler=_StubFAQAgent())
         t1 = asyncio.create_task(sdk1.run_forever())
         assert await sdk1.wait_connected(timeout_s=3.0)
 
@@ -851,7 +857,7 @@ async def test_sdk_already_connected_backs_off_without_resetting() -> None:
         sdk2 = AgentClient(
             gateway_url=ws_url,
             api_key="key-faq",
-            handler=FAQAgent(),
+            handler=_StubFAQAgent(),
             reconnect_initial_s=0.08,
             reconnect_max_s=0.64,
         )

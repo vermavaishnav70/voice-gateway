@@ -22,8 +22,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from scripts.compare_modes import run_comparison
 from scripts.load_test import run_benchmark
-from voice_gateway.agents.faq import FAQAgent
-from voice_gateway.agents.interview import InterviewPanelAgent
+from voice_gateway.agents.echo import EchoAgent
 from voice_gateway.app import create_app
 from voice_gateway.bridge.inprocess import InProcessBridge
 from voice_gateway.bridge.registry import AgentRegistry
@@ -72,7 +71,7 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
 
         # Default session uses cascade
         r_default = await client.post(
-            "/api/sessions", json={"agent_id": "faq", "client_id": "c1"}, headers=admin_hdr
+            "/api/sessions", json={"agent_id": "echo", "client_id": "c1"}, headers=admin_hdr
         )
         assert r_default.status_code == 201
         assert r_default.json()["voice_mode"] == "cascade"
@@ -80,7 +79,7 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
         # Explicit S2S session uses s2s
         r_s2s = await client.post(
             "/api/sessions",
-            json={"agent_id": "interview", "client_id": "c1", "voice_mode": "s2s"},
+            json={"agent_id": "echo", "client_id": "c1", "voice_mode": "s2s"},
             headers=admin_hdr,
         )
         assert r_s2s.status_code == 201
@@ -105,7 +104,7 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
     ) as client:
         r_denied = await client.post(
             "/api/sessions",
-            json={"agent_id": "faq", "client_id": "c1", "voice_mode": "s2s"},
+            json={"agent_id": "echo", "client_id": "c1", "voice_mode": "s2s"},
             headers=admin_hdr,
         )
         assert r_denied.status_code == 403
@@ -114,18 +113,18 @@ async def test_http_voice_mode_switching_and_health_flags() -> None:
 @pytest.mark.asyncio
 async def test_s2s_pipeline_runs_faq_agent_and_traces_jsonl(tmp_path: Path) -> None:
     reg = AgentRegistry()
-    reg.register(FAQAgent())
+    reg.register(EchoAgent())
     bridge = InProcessBridge(reg)
     store = MemorySessionStore()
 
-    session_id = "s2s-faq-1"
-    await store.create(SessionRecord(session_id=session_id, agent_id="faq", voice_mode="s2s"))
-    agent_session = await bridge.open_session(agent_id="faq", session_id=session_id)
+    session_id = "s2s-echo-1"
+    await store.create(SessionRecord(session_id=session_id, agent_id="echo", voice_mode="s2s"))
+    agent_session = await bridge.open_session(agent_id="echo", session_id=session_id)
 
     turns_file = tmp_path / "turns.jsonl"
     tracer = S2STurnTracer(
         session_id=session_id,
-        agent_id="faq",
+        agent_id="echo",
         output_path=turns_file,
         log_transcripts=True,
     )
@@ -165,8 +164,8 @@ async def test_s2s_pipeline_runs_faq_agent_and_traces_jsonl(tmp_path: Path) -> N
     await worker.queue_frame(EndFrame())
     await runner_task
 
-    assert res1 is not None and "Monday" in res1["reply"]
-    assert res2 is not None and "49 dollars" in res2["reply"]
+    assert res1 is not None and "support hours" in res1["reply"]
+    assert res2 is not None and "pricing plan" in res2["reply"]
     assert len(tracer.completed_turns) == 2
 
     rows = load_jsonl(turns_file)
@@ -184,16 +183,16 @@ async def test_s2s_pipeline_runs_faq_agent_and_traces_jsonl(tmp_path: Path) -> N
 @pytest.mark.asyncio
 async def test_s2s_layer1_guardrails_drop_warn_and_exit() -> None:
     reg = AgentRegistry()
-    reg.register(InterviewPanelAgent())
+    reg.register(EchoAgent())
     bridge = InProcessBridge(reg)
     store = MemorySessionStore()
 
     session_id = "s2s-guard-1"
-    await store.create(SessionRecord(session_id=session_id, agent_id="interview", voice_mode="s2s"))
-    agent_session = await bridge.open_session(agent_id="interview", session_id=session_id)
+    await store.create(SessionRecord(session_id=session_id, agent_id="echo", voice_mode="s2s"))
+    agent_session = await bridge.open_session(agent_id="echo", session_id=session_id)
 
     policy = AgentPolicyConfig(min_user_words=2, profanity_action="warn_and_skip")
-    tracer = S2STurnTracer(session_id=session_id, agent_id="interview", output_path=None)
+    tracer = S2STurnTracer(session_id=session_id, agent_id="echo", output_path=None)
     heard_tap = HeardTextTap()
     relay = AgentTurnRelay(
         session=agent_session,
@@ -226,13 +225,13 @@ async def test_s2s_layer1_guardrails_drop_warn_and_exit() -> None:
 @pytest.mark.asyncio
 async def test_s2s_interruption_records_heard_text() -> None:
     reg = AgentRegistry()
-    reg.register(FAQAgent())
+    reg.register(EchoAgent())
     bridge = InProcessBridge(reg)
     store = MemorySessionStore()
 
     session_id = "s2s-int-1"
-    await store.create(SessionRecord(session_id=session_id, agent_id="faq", voice_mode="s2s"))
-    agent_session = await bridge.open_session(agent_id="faq", session_id=session_id)
+    await store.create(SessionRecord(session_id=session_id, agent_id="echo", voice_mode="s2s"))
+    agent_session = await bridge.open_session(agent_id="echo", session_id=session_id)
 
     heard_tap = HeardTextTap()
     relay = AgentTurnRelay(
@@ -299,11 +298,11 @@ async def test_s2s_live_service_config_and_relay_captions() -> None:
     assert live._inference_on_context_initialization is False  # noqa: SLF001
 
     reg = AgentRegistry()
-    reg.register(FAQAgent())
+    reg.register(EchoAgent())
     bridge = InProcessBridge(reg)
     store = MemorySessionStore()
-    await store.create(SessionRecord(session_id="s2s-cap-1", agent_id="faq", voice_mode="s2s"))
-    agent_session = await bridge.open_session(agent_id="faq", session_id="s2s-cap-1")
+    await store.create(SessionRecord(session_id="s2s-cap-1", agent_id="echo", voice_mode="s2s"))
+    agent_session = await bridge.open_session(agent_id="echo", session_id="s2s-cap-1")
 
     captions: list[dict] = []
 
@@ -319,7 +318,7 @@ async def test_s2s_live_service_config_and_relay_captions() -> None:
     )
     try:
         res = await relay.ask("What are your support hours?")
-        assert "Monday" in res.reply
+        assert "support hours" in res.reply
         types = [c["type"] for c in captions]
         assert "caption.user" in types
         assert "caption.assistant" in types

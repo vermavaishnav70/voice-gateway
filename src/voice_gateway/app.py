@@ -41,8 +41,6 @@ from redis.asyncio import from_url as redis_from_url
 from redis.exceptions import RedisError
 
 from voice_gateway.agents.echo import EchoAgent
-from voice_gateway.agents.faq import FAQAgent
-from voice_gateway.agents.interview import InterviewPanelAgent
 from voice_gateway.auth import (
     CONSOLE_COOKIE_NAME,
     DUMMY_PASSWORD_HASH,
@@ -664,8 +662,6 @@ def create_app(
     registry = AgentRegistry()
     if register_default_inprocess_agents and config.bridge.register_default_agents:
         registry.register(EchoAgent())
-        registry.register(InterviewPanelAgent())
-        registry.register(FAQAgent())
 
     inprocess_bridge = InProcessBridge(
         registry,
@@ -693,7 +689,10 @@ def create_app(
     )
     health = ProviderHealthRegistry()
     ice_dicts = secrets.ice_servers_json()
-    ice_servers = [IceServer(**entry) for entry in ice_dicts] or None
+    is_loopback_host = config.server.host in ("127.0.0.1", "localhost", "::1")
+    ice_servers = (
+        None if is_loopback_host else ([IceServer(**entry) for entry in ice_dicts] or None)
+    )
     webrtc_handler = SmallWebRTCRequestHandler(ice_servers=ice_servers)
     loopback_handler = SmallWebRTCRequestHandler(ice_servers=ice_servers)
     rate_limiter = SlidingWindowRateLimiter()

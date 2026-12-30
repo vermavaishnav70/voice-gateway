@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS api_keys (
 );
 
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'session';
+ALTER TABLE api_keys DROP CONSTRAINT IF EXISTS api_keys_scope_check;
+ALTER TABLE api_keys ADD CONSTRAINT api_keys_scope_check
+    CHECK (scope IN ('user', 'session', 'agent_ws'));
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_owner_id ON api_keys (owner_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_agent_id ON api_keys (agent_id);

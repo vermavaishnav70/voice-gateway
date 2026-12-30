@@ -175,6 +175,18 @@ class ResilientNvidiaTTSService(NvidiaTTSService):
             else min(5.0, self._request_timeout_s)
         )
         self._startup_config_error: Exception | None = None
+        self._config_loaded: bool = False
+
+    async def setup(self, setup) -> None:
+        """Initialize client without blocking pipeline StartFrame on GetRivaSynthesisConfig."""
+        await super(NvidiaTTSService, self).setup(setup)
+        self._initialize_client()
+        self._config = None
+        self._config_loaded = False
+        self._load_zero_shot_audio_prompt()
+        logger.debug(
+            f"Initialized {self} with model: {self._settings.model} (lazy synthesis config)"
+        )
 
     async def _create_synthesis_config(self):
         """Fetch synthesis config with a bounded timeout; defer failures to run_tts failover."""
@@ -293,6 +305,9 @@ class ResilientNvidiaTTSService(NvidiaTTSService):
             self._stream_state = None
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+        if not self._config_loaded and self._startup_config_error is None:
+            self._config = await self._create_synthesis_config()
+            self._config_loaded = True
         if self._startup_config_error is not None:
             exc = self._startup_config_error
             category, _should_failover, _is_timeout = classify_provider_error(exc, str(exc))
