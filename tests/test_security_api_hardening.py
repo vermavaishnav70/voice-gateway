@@ -248,18 +248,19 @@ def test_production_startup_validation_and_config_hardening(
     monkeypatch.setenv("PORT", "8080")
     monkeypatch.delenv("GATEWAY_ENV", raising=False)
     with pytest.raises(RuntimeError, match="GATEWAY_ADMIN_API_KEY"):
-        create_app(config=_test_config(), secrets=Secrets())
+        create_app(config=_test_config(), secrets=Secrets(_env_file=None))
 
     with pytest.raises(RuntimeError, match="GATEWAY_SESSION_SIGNING_SECRET"):
         create_app(
             config=_test_config(),
-            secrets=Secrets(GATEWAY_ADMIN_API_KEY="x" * 40),
+            secrets=Secrets(_env_file=None, GATEWAY_ADMIN_API_KEY="x" * 40),
         )
 
     with pytest.raises(RuntimeError, match="at least 32"):
         create_app(
             config=_test_config(),
             secrets=Secrets(
+                _env_file=None,
                 GATEWAY_ADMIN_API_KEY="short-key",
                 GATEWAY_SESSION_SIGNING_SECRET="y" * 40,
             ),
@@ -273,7 +274,7 @@ def test_production_startup_validation_and_config_hardening(
     monkeypatch.delenv("PORT", raising=False)
     monkeypatch.setenv("GATEWAY_ENV", "production")
     with pytest.raises(RuntimeError, match="GATEWAY_ADMIN_API_KEY"):
-        create_app(config=_test_config(), secrets=Secrets())
+        create_app(config=_test_config(), secrets=Secrets(_env_file=None))
 
     monkeypatch.delenv("GATEWAY_ENV", raising=False)
 
@@ -433,7 +434,16 @@ async def test_cleanup_callback_identity_guard_and_setup_error_teardown(
 
 @pytest.mark.asyncio
 async def test_resume_ownership_and_active_status_enforcement() -> None:
+    from voice_gateway.bridge.handler import AgentHandler
+
+    class _OtherAgent(AgentHandler):
+        agent_id = "other-agent"
+
+        async def on_turn(self, ctx: Any, event: Any):
+            yield f"other: {event.text}"
+
     app = create_app(config=_test_config(), secrets=_test_secrets())
+    app.state.gateway.registry.register(_OtherAgent())
     transport = httpx.ASGITransport(app=app)
 
     async with (
@@ -470,7 +480,7 @@ async def test_resume_ownership_and_active_status_enforcement() -> None:
         )
         wrong_agent = await alice.post(
             "/api/sessions",
-            json={"agent_id": "faq", "resume_session_id": s_a["session_id"]},
+            json={"agent_id": "other-agent", "resume_session_id": s_a["session_id"]},
         )
         assert wrong_agent.status_code == 403
 

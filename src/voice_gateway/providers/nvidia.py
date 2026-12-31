@@ -197,7 +197,7 @@ class ResilientNvidiaTTSService(NvidiaTTSService):
             config = await asyncio.wait_for(
                 asyncio.to_thread(
                     self._service.stub.GetRivaSynthesisConfig,
-                    rtts.RivaSynthesisConfigRequest(),
+                    rtts.RivaSynthesisConfigRequest(),  # pyright: ignore[reportAttributeAccessIssue]
                     metadata=self._service.auth.get_auth_metadata(),
                     timeout=self._setup_timeout_s,
                 ),

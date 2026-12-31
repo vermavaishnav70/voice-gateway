@@ -80,7 +80,12 @@ from voice_gateway.pipeline.builder import (
     install_safe_datachannel_guard,
     make_datachannel_backpressure_checker,
 )
-from voice_gateway.pipeline.guardrails import SessionPolicyGuard
+from voice_gateway.pipeline.guardrails import (
+    InputVerdict,
+    SessionPolicyGuard,
+    evaluate_user_input_guard,
+    start_duration_watchdog,
+)
 from voice_gateway.pipeline.heard_text import HeardTextTap
 from voice_gateway.providers.failover import ProviderHealthRegistry
 from voice_gateway.session.models import TranscriptEntry
@@ -477,22 +482,31 @@ class AgentTurnRelay:
             return RelayResult(reply="", action="silent")
         self.start()
         text = (user_text or "").strip()
-        verdict = self._guard.check_user_input(text)
+
+        async def _on_warn(verdict: InputVerdict) -> None:
+            if verdict.speak_text:
+                await self._emit_caption({"type": "caption.system", "text": verdict.speak_text})
+
+        async def _on_end(verdict: InputVerdict) -> None:
+            if verdict.speak_text:
+                await self._emit_caption({"type": "caption.system", "text": verdict.speak_text})
+            self._set_pending_end(verdict.reason)
+
+        verdict = await evaluate_user_input_guard(
+            self._guard,
+            text,
+            tracer=self._tracer,
+            on_warn=_on_warn,
+            on_end=_on_end,
+        )
         if verdict.action == "drop":
-            if self._tracer is not None:
-                self._tracer.discard_current()
             return RelayResult(reply="", action="silent")
         if verdict.action == "warn_and_skip":
-            warn_text = verdict.speak_text or ""
-            if warn_text:
-                await self._emit_caption({"type": "caption.system", "text": warn_text})
-            return RelayResult(reply=warn_text, action="reply")
+            return RelayResult(reply=verdict.speak_text or "", action="reply")
         if verdict.action == "end_session":
-            goodbye = verdict.speak_text or ""
-            if goodbye:
-                await self._emit_caption({"type": "caption.system", "text": goodbye})
-            self._set_pending_end(verdict.reason)
-            return RelayResult(reply=goodbye, action="end", end_reason=verdict.reason)
+            return RelayResult(
+                reply=verdict.speak_text or "", action="end", end_reason=verdict.reason
+            )
 
         # Clean up any prior unfinished active turn before overwriting
         if self._active_turn_id is not None and not self._reply_finished:
@@ -755,31 +769,25 @@ class S2SSessionProcessor(FrameProcessor):
         )
 
     def _start_duration_timer(self) -> None:
-        remaining = self._relay.guard.remaining_duration_s()
-        if remaining is None or self._duration_task is not None:
+        if self._duration_task is not None:
             return
-        self._duration_task = asyncio.create_task(
-            self._session_duration_watchdog(remaining),
+        self._duration_task = start_duration_watchdog(
+            self._relay.guard,
             name=f"s2s-duration-{self._relay._session.session_id}",  # noqa: SLF001
+            on_expired=self._handle_duration_expired,
         )
 
-    async def _session_duration_watchdog(self, delay_s: float) -> None:
-        try:
-            if delay_s > 0:
-                await asyncio.sleep(delay_s)
-            if self._ended:
-                return
-            logger.info(
-                f"S2S proactive max_session_duration_s reached for "
-                f"session={self._relay._session.session_id}"  # noqa: SLF001
-            )
-            goodbye = self._relay.guard.policy.session_limit_goodbye_text
-            if goodbye:
-                await self._relay._emit_caption({"type": "caption.system", "text": goodbye})  # noqa: SLF001
-            self._relay.pending_end_reason = "max_session_duration_reached"
-            await self._end_session("max_session_duration_reached")
-        except asyncio.CancelledError:
+    async def _handle_duration_expired(self, reason: str, goodbye: str) -> None:
+        if self._ended:
             return
+        logger.info(
+            f"S2S proactive max_session_duration_s reached for "
+            f"session={self._relay._session.session_id}"  # noqa: SLF001
+        )
+        if goodbye:
+            await self._relay._emit_caption({"type": "caption.system", "text": goodbye})  # noqa: SLF001
+        self._relay.pending_end_reason = reason
+        await self._end_session(reason)
 
     async def _end_session(self, reason: str) -> None:
         if self._ended:

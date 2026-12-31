@@ -41,8 +41,8 @@ class RedisSessionStore:
         return f"{self._prefix}{session_id}"
 
     async def ping(self) -> None:
-        ping_fn = getattr(self._client, "ping", None)
-        if callable(ping_fn):
+        ping_fn: Any = getattr(self._client, "ping", None)
+        if ping_fn is not None:
             await ping_fn()
 
     async def _save(self, rec: SessionRecord) -> None:
@@ -75,8 +75,8 @@ class RedisSessionStore:
         remove_from_active: bool = False,
     ) -> None:
         """Apply `mutator(rec)` atomically via Redis WATCH/MULTI/EXEC retry loop."""
-        pipeline_fn = getattr(self._client, "pipeline", None)
-        if not callable(pipeline_fn):
+        pipeline_fn: Any = getattr(self._client, "pipeline", None)
+        if pipeline_fn is None:
             # Fallback for minimal in-memory stubs without pipeline() support
             rec = await self.get(session_id)
             if rec is None:

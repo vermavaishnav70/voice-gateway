@@ -46,6 +46,7 @@ from pipecat.turns.user_start import (
     VADUserTurnStartStrategy,
 )
 from pipecat.turns.user_stop import (
+    BaseUserTurnStopStrategy,
     SpeechTimeoutUserTurnStopStrategy,
     TurnAnalyzerUserTurnStopStrategy,
 )
@@ -83,18 +84,9 @@ _CACHED_SMART_TURN_SESSIONS: dict[int, ort.InferenceSession] = {}
 
 
 def _resolve_package_resource(package_path: str, model_name: str) -> str:
-    try:
-        import importlib_resources as impresources
+    from importlib import resources
 
-        return str(impresources.files(package_path).joinpath(model_name))
-    except BaseException:
-        from importlib import resources as impresources
-
-        try:
-            with impresources.path(package_path, model_name) as f:
-                return str(f)
-        except BaseException:
-            return str(impresources.files(package_path).joinpath(model_name))
+    return str(resources.files(package_path).joinpath(model_name))
 
 
 def _get_cached_silero_session() -> ort.InferenceSession:
@@ -340,6 +332,7 @@ def build_user_turn_strategies(cfg: TurnTakingConfig) -> UserTurnStrategies:
             ),
         ]
 
+    stop_strategies: list[BaseUserTurnStopStrategy]
     if cfg.use_smart_turn:
         stop_strategies = [
             TurnAnalyzerUserTurnStopStrategy(turn_analyzer=create_smart_turn_analyzer(cfg))

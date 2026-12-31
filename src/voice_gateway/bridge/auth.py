@@ -258,12 +258,7 @@ class AgentKeyManager:
                             revoked_at=now,
                         )
                         await self._store.save_key(revoked_env)
-                replace_fn = getattr(self._store, "replace_admin_agent_key", None)
-                if callable(replace_fn):
-                    await replace_fn(rec)
-                else:
-                    await self._store.revoke_agent_keys(clean_agent, admin_only=True)
-                    await self._store.save_key(rec)
+                await self._store.replace_admin_agent_key(rec)
             else:
                 await self._store.save_key(rec)
 

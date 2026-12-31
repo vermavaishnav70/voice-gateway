@@ -43,7 +43,12 @@ from voice_gateway.contract.events import (
     TranscriptPartial,
     UserInterrupted,
 )
-from voice_gateway.pipeline.guardrails import SessionPolicyGuard
+from voice_gateway.pipeline.guardrails import (
+    InputVerdict,
+    SessionPolicyGuard,
+    evaluate_user_input_guard,
+    start_duration_watchdog,
+)
 from voice_gateway.pipeline.heard_text import HeardTextTap
 from voice_gateway.session.models import TranscriptEntry
 from voice_gateway.session.store import SessionStore
@@ -240,37 +245,29 @@ class AgentBridgeProcessor(FrameProcessor):
         self._duration_task = None
 
     def _start_duration_timer(self) -> None:
-        remaining = self._guard.remaining_duration_s()
-        if remaining is None or self._duration_task is not None:
+        if self._duration_task is not None:
             return
-        self._duration_task = asyncio.create_task(
-            self._session_duration_watchdog(remaining),
+        self._duration_task = start_duration_watchdog(
+            self._guard,
             name=f"session-duration-{self._session.session_id}",
+            on_expired=self._handle_duration_expired,
         )
 
-    async def _session_duration_watchdog(self, delay_s: float) -> None:
-        try:
-            if delay_s > 0:
-                await asyncio.sleep(delay_s)
-            if self._stopping or self._session_ending:
-                return
-            logger.info(
-                f"Proactive max_session_duration_s reached for session={self._session.session_id}"
-            )
-            self._session_ending = True
-            self._pending_end_reason = "max_session_duration_reached"
-            self._cancel_watchdog()
-            await self._cancel_active_turn_locally(notify_agent=True)
-            goodbye = self._guard.policy.session_limit_goodbye_text
-            if goodbye:
-                await self._speak_system_message(goodbye)
-            await self._push_caption(
-                {"type": "session.ended", "reason": "max_session_duration_reached"}
-            )
-            await self._store.end(self._session.session_id, "max_session_duration_reached")
-            await self._trigger_session_end("max_session_duration_reached")
-        except asyncio.CancelledError:
+    async def _handle_duration_expired(self, reason: str, goodbye: str) -> None:
+        if self._stopping or self._session_ending:
             return
+        logger.info(
+            f"Proactive max_session_duration_s reached for session={self._session.session_id}"
+        )
+        self._session_ending = True
+        self._pending_end_reason = reason
+        self._cancel_watchdog()
+        await self._cancel_active_turn_locally(notify_agent=True)
+        if goodbye:
+            await self._speak_system_message(goodbye)
+        await self._push_caption({"type": "session.ended", "reason": reason})
+        await self._store.end(self._session.session_id, reason)
+        await self._trigger_session_end(reason)
 
     def _start_watchdog(self, turn_id: str) -> None:
         self._cancel_watchdog()
@@ -588,7 +585,7 @@ class AgentBridgeProcessor(FrameProcessor):
 
     def _extract_latest_user_text(self, frame: LLMContextFrame) -> str | None:
         msgs = frame.context.get_messages()
-        user_msgs = [m for m in msgs if m.get("role") == "user"]
+        user_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"]
         if not user_msgs or len(user_msgs) <= self._last_user_msg_count:
             return None
         self._last_user_msg_count = len(user_msgs)
@@ -607,20 +604,18 @@ class AgentBridgeProcessor(FrameProcessor):
     async def _start_turn(self, text: str) -> None:
         if not text or self._session_ending or self._stopping:
             return
-        verdict = self._guard.check_user_input(text)
-        if verdict.action == "drop":
+
+        async def _on_drop(verdict: InputVerdict) -> None:
             logger.debug(f"Policy dropped user turn (reason={verdict.reason}, chars={len(text)})")
-            if self._tracer is not None:
-                self._tracer.discard_current()
-            return
-        if verdict.action == "warn_and_skip":
+
+        async def _on_warn(verdict: InputVerdict) -> None:
             logger.info(
                 f"Policy skipped turn ({verdict.reason}) for session={self._session.session_id}"
             )
             if verdict.speak_text:
                 await self._speak_system_message(verdict.speak_text)
-            return
-        if verdict.action == "end_session":
+
+        async def _on_end(verdict: InputVerdict) -> None:
             logger.info(f"Policy ending session={self._session.session_id} reason={verdict.reason}")
             self._session_ending = True
             self._pending_end_reason = verdict.reason
@@ -633,6 +628,16 @@ class AgentBridgeProcessor(FrameProcessor):
             await self._push_caption({"type": "session.ended", "reason": verdict.reason})
             await self._store.end(self._session.session_id, verdict.reason)
             await self._trigger_session_end(verdict.reason)
+
+        verdict = await evaluate_user_input_guard(
+            self._guard,
+            text,
+            tracer=self._tracer,
+            on_drop=_on_drop,
+            on_warn=_on_warn,
+            on_end=_on_end,
+        )
+        if verdict.action != "allow":
             return
 
         # Cleanly cancel & notify any prior active turn before overwriting `_active_turn_id`.

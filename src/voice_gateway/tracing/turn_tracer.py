@@ -442,7 +442,7 @@ class TurnTracer(BaseObserver):
             if data.direction != FrameDirection.DOWNSTREAM:
                 return
             msgs = frame.context.get_messages()
-            user_msgs = [m for m in msgs if m.get("role") == "user"]
+            user_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"]
             if len(user_msgs) <= self._last_user_msg_count:
                 return
             self._last_user_msg_count = len(user_msgs)

@@ -313,13 +313,17 @@ class WebSocketBridge:
         agent_id: str,
         *,
         owner_id: str | None = None,
-        include_global: bool = True,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
+        include_global: bool | None = None,
     ) -> bool:
+        del allow_inprocess
+        effective_global = include_global_ws if include_global is None else include_global
         return (
             self._resolve_route_key(
                 agent_id,
                 owner_id=owner_id,
-                include_global=include_global,
+                include_global=effective_global,
             )
             is not None
         )
@@ -328,8 +332,12 @@ class WebSocketBridge:
         self,
         *,
         owner_id: str | None = None,
-        include_global: bool = True,
+        include_inprocess: bool = True,
+        include_global_ws: bool = True,
+        include_global: bool | None = None,
     ) -> list[dict[str, Any]]:
+        del include_inprocess
+        effective_global = include_global_ws if include_global is None else include_global
         results: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         # User's own private WS agents come first so they shadow global agents of the same name.
@@ -348,7 +356,7 @@ class WebSocketBridge:
                         "active_sessions": len(self._sessions.get(conn.route_key, {})),
                     }
                 )
-        if include_global or owner_id is None:
+        if effective_global or owner_id is None:
             for conn in self._connections.values():
                 if conn.closed or conn.owner_id is not None or conn.agent_id in seen_ids:
                     continue
@@ -373,12 +381,16 @@ class WebSocketBridge:
         agent_config: dict[str, Any] | None = None,
         checkpoint: dict[str, Any] | None = None,
         owner_id: str | None = None,
-        include_global: bool = True,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
+        include_global: bool | None = None,
     ) -> WebSocketAgentSession:
+        del allow_inprocess
+        effective_global = include_global_ws if include_global is None else include_global
         route_key = self._resolve_route_key(
             agent_id,
             owner_id=owner_id,
-            include_global=include_global,
+            include_global=effective_global,
         )
         if route_key is None:
             raise AgentUnavailable(agent_id, "No remote agent WebSocket connected")

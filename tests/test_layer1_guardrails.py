@@ -70,19 +70,40 @@ def test_user_exit_phrase_matching() -> None:
     )
 
 
-def test_toml_per_agent_policy_inheritance() -> None:
+def test_toml_per_agent_policy_inheritance(tmp_path: Path) -> None:
     cfg, _secrets = load_config(Path("config/gateway.toml"))
     echo_pol = cfg.policy_for("echo")
-    int_pol = cfg.policy_for("interview")
-    other_pol = cfg.policy_for("faq")
+    default_pol = cfg.policy_for("custom-agent")
 
     assert echo_pol.profanity_action == "pass"
     assert echo_pol.enable_user_exit_phrases is False
     assert echo_pol.max_consecutive_duplicate_replies == 0
-    assert int_pol.max_turns == 30
-    assert int_pol.profanity_action == "warn_and_skip"
-    assert int_pol.max_reply_chars_per_turn == 900
-    assert other_pol.max_turns == 50
+    assert default_pol.max_turns == 50
+    assert default_pol.profanity_action == "warn_and_skip"
+    assert default_pol.max_reply_chars_per_turn == 1200
+
+    override_toml = tmp_path / "override.toml"
+    override_toml.write_text(
+        """
+[agent_policy]
+max_turns = 50
+profanity_action = "warn_and_skip"
+max_reply_chars_per_turn = 1200
+
+[agent_policies.test-bot]
+max_turns = 30
+max_reply_chars_per_turn = 900
+min_user_words = 2
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    override_cfg, _ = load_config(override_toml)
+    bot_pol = override_cfg.policy_for("test-bot")
+    assert bot_pol.max_turns == 30
+    assert bot_pol.profanity_action == "warn_and_skip"
+    assert bot_pol.max_reply_chars_per_turn == 900
+    assert bot_pol.min_user_words == 2
 
 
 def test_policy_guard_profanity_strikes_duration_and_turn_limits() -> None:
@@ -133,14 +154,12 @@ def test_policy_guard_profanity_strikes_duration_and_turn_limits() -> None:
 
 
 def test_policy_guard_drops_stray_single_words_when_min_user_words_is_two() -> None:
-    """Interview policy drops stray 1-word pickups while allowing explicit 1-word intents."""
+    """min_user_words=2 drops stray 1-word pickups while allowing explicit 1-word intents."""
     cfg, _ = load_config(Path("config/gateway.toml"))
     assert cfg.stt.languages == ["en-IN", "en-US"]
-    assert "marks" in cfg.stt.vocabulary
 
-    interview_pol = cfg.policy_for("interview")
-    assert interview_pol.min_user_words == 2
-    guard = SessionPolicyGuard(interview_pol)
+    strict_pol = AgentPolicyConfig(min_user_words=2)
+    guard = SessionPolicyGuard(strict_pol)
 
     # Stray single-word noise / side-speech is dropped silently without consuming a turn
     v_noise = guard.check_user_input("Sarah")

@@ -10,12 +10,13 @@ without leaking any domain logic (e.g. interview rubrics) into the gateway:
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from voice_gateway.config import AgentPolicyConfig
 
@@ -456,3 +457,53 @@ class SessionPolicyGuard:
             self._duplicate_streak = 0
 
         return self._duplicate_streak >= limit
+
+
+async def evaluate_user_input_guard(
+    guard: SessionPolicyGuard,
+    text: str,
+    *,
+    tracer: Any = None,
+    on_drop: Callable[[InputVerdict], Awaitable[None]] | None = None,
+    on_warn: Callable[[InputVerdict], Awaitable[None]] | None = None,
+    on_end: Callable[[InputVerdict], Awaitable[None]] | None = None,
+) -> InputVerdict:
+    """Evaluate `guard.check_user_input(text)` and run shared drop/warn/end hooks."""
+    verdict = guard.check_user_input(text)
+    if verdict.action == "drop":
+        if tracer is not None:
+            tracer.discard_current()
+        if on_drop is not None:
+            await on_drop(verdict)
+    elif verdict.action == "warn_and_skip":
+        if on_warn is not None:
+            await on_warn(verdict)
+    elif verdict.action == "end_session":
+        if on_end is not None:
+            await on_end(verdict)
+    return verdict
+
+
+def start_duration_watchdog(
+    guard: SessionPolicyGuard,
+    *,
+    name: str,
+    on_expired: Callable[[str, str], Awaitable[None]],
+) -> asyncio.Task[None] | None:
+    """Schedule a proactive max-duration watchdog task when `max_session_duration_s` is enabled."""
+    remaining = guard.remaining_duration_s()
+    if remaining is None:
+        return None
+
+    async def _watchdog() -> None:
+        try:
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            await on_expired(
+                "max_session_duration_reached",
+                guard.policy.session_limit_goodbye_text,
+            )
+        except asyncio.CancelledError:
+            return
+
+    return asyncio.create_task(_watchdog(), name=name)

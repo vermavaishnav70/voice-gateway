@@ -36,29 +36,23 @@ Open:
 Run the gateway in WebSocket-only mode (`--no-default-agents`) or hybrid mode, then dial in any agent:
 
 ```bash
-# Built-in FAQ bot over WebSocket SDK
-uv run python scripts/run_agent.py faq --key dev-faq-key
-
-# Built-in mock interview agent over WebSocket SDK
-uv run python scripts/run_agent.py interview --key dev-interview-key
-
-# Real Multi-Agent-Interview-Panel backend (running at http://127.0.0.1:8000)
-uv run python scripts/run_agent.py interview-panel \
-  --key dev-interview-key \
-  --panel-url http://127.0.0.1:8000
+# Built-in echo diagnostic agent over WebSocket SDK
+VOICE_GATEWAY_AGENT_KEY=dev-echo-key uv run python scripts/run_agent.py echo
 
 # Local text-only test mode (no audio, no gateway needed)
-uv run python scripts/run_agent.py faq --local
+uv run python scripts/run_agent.py echo --local
 ```
+
+To connect your own external agent over the Python SDK or raw WebSocket protocol, see `CONNECTING_AGENTS.md`.
 
 ---
 
 ## Switchable Voice Modes (Gate 7)
 
-Every agent (`echo`, `faq`, `interview`, or any external WebSocket agent) works unchanged in **both** voice modes. Clients choose per session via `POST /api/sessions`:
+Every agent (`echo` or any external WebSocket agent) works unchanged in **both** voice modes. Clients choose per session via `POST /api/sessions`:
 
 ```json
-{ "agent_id": "interview", "client_id": "browser-1", "voice_mode": "s2s" }
+{ "agent_id": "echo", "client_id": "browser-1", "voice_mode": "s2s" }
 ```
 
 | Aspect | Cascade (`"cascade"`, default) | Speech-to-Speech (`"s2s"`) |
@@ -157,9 +151,6 @@ GOOGLE_API_KEY=... .venv/bin/pytest -q -m real
 
 # Summarize server + client latency logs (p50/p95/p99 + n)
 .venv/bin/python scripts/latency_report.py
-
-# FAQ accuracy eval (target >90% including abstentions)
-.venv/bin/python evals/faq/run_faq_eval.py
 
 # Transcription WER eval on your local consented clips (evals/data/manifest.jsonl)
 .venv/bin/python evals/transcription/run_wer.py

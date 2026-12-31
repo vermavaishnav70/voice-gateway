@@ -20,7 +20,7 @@ def main() -> None:
     parser.add_argument(
         "--no-default-agents",
         action="store_true",
-        help="Do not register in-process echo/interview/faq agents (remote SDK agents only)",
+        help="Do not register the built-in in-process echo agent (remote SDK agents only)",
     )
     args = parser.parse_args()
 

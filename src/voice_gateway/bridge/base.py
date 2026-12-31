@@ -58,14 +58,30 @@ class AgentBridge(Protocol):
         resumed: bool = False,
         agent_config: dict[str, Any] | None = None,
         checkpoint: dict[str, Any] | None = None,
+        owner_id: str | None = None,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
     ) -> AgentSession:
         """Open a session with the target agent or raise AgentUnavailable."""
         ...
 
-    def has_agent(self, agent_id: str) -> bool:
+    def has_agent(
+        self,
+        agent_id: str,
+        *,
+        owner_id: str | None = None,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
+    ) -> bool:
         """Return True if an agent with `agent_id` is currently available."""
         ...
 
-    def list_agents(self) -> list[dict[str, Any]]:
+    def list_agents(
+        self,
+        *,
+        owner_id: str | None = None,
+        include_inprocess: bool = True,
+        include_global_ws: bool = True,
+    ) -> list[dict[str, Any]]:
         """Return metadata for currently available agents."""
         ...

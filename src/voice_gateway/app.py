@@ -263,7 +263,7 @@ class SecurityHeadersMiddleware:
 
         async def _send_with_headers(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
-                raw_headers = list(message.get("headers") or ())
+                raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers") or ())
                 existing_names = {k.lower() for k, _ in raw_headers}
 
                 def _add(name: bytes, value: bytes) -> None:
@@ -719,20 +719,16 @@ def create_app(
     )
 
     async def _disconnect_ws_by_key_id(key_id: str) -> None:
-        fn = getattr(ws_bridge, "disconnect_by_key_id", None)
-        if callable(fn):
-            try:
-                await fn(key_id)
-            except Exception as exc:
-                logger.warning(f"Error disconnecting WS for key_id={key_id}: {exc}")
+        try:
+            await ws_bridge.disconnect_by_key_id(key_id)
+        except Exception as exc:
+            logger.warning(f"Error disconnecting WS for key_id={key_id}: {exc}")
 
     async def _disconnect_ws_agent(agent_id: str) -> None:
-        fn = getattr(ws_bridge, "disconnect_agent", None)
-        if callable(fn):
-            try:
-                await fn(agent_id)
-            except Exception as exc:
-                logger.warning(f"Error disconnecting WS agent '{agent_id}': {exc}")
+        try:
+            await ws_bridge.disconnect_agent(agent_id)
+        except Exception as exc:
+            logger.warning(f"Error disconnecting WS agent '{agent_id}': {exc}")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -760,12 +756,10 @@ def create_app(
             with contextlib.suppress(Exception):
                 await session_manager.stop_background_tasks()
 
-            ws_shutdown = getattr(ws_bridge, "shutdown", None)
-            if callable(ws_shutdown):
-                try:
-                    await asyncio.wait_for(ws_shutdown(), timeout=5.0)
-                except Exception as exc:
-                    logger.warning(f"Error shutting down ws_bridge: {exc}")
+            try:
+                await asyncio.wait_for(ws_bridge.shutdown(), timeout=5.0)
+            except Exception as exc:
+                logger.warning(f"Error shutting down ws_bridge: {exc}")
 
             try:
                 await session_manager.shutdown(timeout_s=10.0)
@@ -921,10 +915,8 @@ def create_app(
         claims = console_sessions.verify(raw_cookie)
         if claims is None:
             return None
-        if claims.jti:
-            is_revoked_fn = getattr(auth_store, "is_console_token_revoked", None)
-            if callable(is_revoked_fn) and await is_revoked_fn(claims.jti):
-                return None
+        if claims.jti and await auth_store.is_console_token_revoked(claims.jti):
+            return None
         user = await auth_store.get_user_by_id(claims.user_id)
         if user is None:
             return None
@@ -1299,9 +1291,9 @@ def create_app(
         if raw_cookie:
             claims = console_sessions.revoke_token(raw_cookie)
             if claims is not None and claims.jti:
-                revoke_fn = getattr(auth_store, "revoke_console_token", None)
-                if callable(revoke_fn):
-                    await revoke_fn(claims.jti, datetime.fromtimestamp(claims.exp, tz=UTC))
+                await auth_store.revoke_console_token(
+                    claims.jti, datetime.fromtimestamp(claims.exp, tz=UTC)
+                )
         response.delete_cookie(
             key=CONSOLE_COOKIE_NAME,
             path="/",
@@ -1470,35 +1462,24 @@ def create_app(
                                 f"sessions:user:{key_rec.owner_id}",
                                 limit=config.limits.sessions_rate_limit_per_ip,
                             )
-                            if (
-                                key_rec.agent_id != USER_KEY_AGENT_WILDCARD
-                                and key_rec.agent_id != body.agent_id
-                            ):
-                                raise HTTPException(
-                                    status_code=403,
-                                    detail=(
-                                        f"API key is scoped to agent '{key_rec.agent_id}', "
-                                        f"not '{body.agent_id}'"
-                                    ),
-                                )
-                            authorized = True
+                        if (
+                            key_rec.agent_id != USER_KEY_AGENT_WILDCARD
+                            and key_rec.agent_id != body.agent_id
+                        ):
+                            raise HTTPException(
+                                status_code=403,
+                                detail=(
+                                    f"API key is scoped to agent '{key_rec.agent_id}', "
+                                    f"not '{body.agent_id}'"
+                                ),
+                            )
+                        authorized = True
+                        if key_rec.owner_id is not None:
                             owner_id = f"user:{key_rec.owner_id}"
                             allow_inprocess = False
                             include_global_ws = False
                         else:
                             # Legacy/admin global agent-bound key
-                            if (
-                                key_rec.agent_id != USER_KEY_AGENT_WILDCARD
-                                and key_rec.agent_id != body.agent_id
-                            ):
-                                raise HTTPException(
-                                    status_code=403,
-                                    detail=(
-                                        f"API key is scoped to agent '{key_rec.agent_id}', "
-                                        f"not '{body.agent_id}'"
-                                    ),
-                                )
-                            authorized = True
                             owner_id = f"key:{key_rec.key_id}"
 
         if config.limits.require_api_key_for_sessions and not authorized:

@@ -296,7 +296,8 @@ class AgentClient:
     ) -> None:
         turn_id = event.turn_id
         try:
-            async with contextlib.aclosing(self._handler.on_turn(ctx, event)) as agen:
+            agen = self._handler.on_turn(ctx, event)
+            try:
                 async for chunk in agen:
                     if ctx.cancelled.is_set() or turn_id in rt.cancelled_turns:
                         return
@@ -325,6 +326,10 @@ class AgentClient:
                     )
                     if not sent:
                         return
+            finally:
+                aclose = getattr(agen, "aclose", None)
+                if aclose is not None:
+                    await aclose()
 
             if ctx.cancelled.is_set() or turn_id in rt.cancelled_turns:
                 return

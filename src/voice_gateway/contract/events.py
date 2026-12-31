@@ -14,6 +14,9 @@ Unknown fields are silently ignored (`extra="ignore"`) for forward compatibility
 No domain-specific (e.g. interview) terms appear in event names or core fields.
 """
 
+# Pydantic discriminated unions narrow `type: str` on `Event` to `Literal[...]`.
+# pyright: reportIncompatibleVariableOverride=false
+
 from __future__ import annotations
 
 import json

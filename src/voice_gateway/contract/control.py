@@ -1,5 +1,8 @@
 """WebSocket connection-level control messages (handshake and heartbeats)."""
 
+# Pydantic discriminated unions narrow `type: str` on `_ControlBase` to `Literal[...]`.
+# pyright: reportIncompatibleVariableOverride=false
+
 from __future__ import annotations
 
 from datetime import UTC, datetime

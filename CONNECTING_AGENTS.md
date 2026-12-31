@@ -41,14 +41,14 @@ Every remote agent needs a bearer key bound to its `agent_id`. You can configure
 Add your `agent_id:secret_key` pair to `GATEWAY_AGENT_KEYS` (comma-separated):
 
 ```dotenv
-GATEWAY_AGENT_KEYS=my-agent:dev-my-agent-key,interview:dev-interview-key,faq:dev-faq-key
+GATEWAY_AGENT_KEYS=my-agent:dev-my-agent-key,echo:dev-echo-key
 ```
 
 Restart the gateway after editing `.env`:
 
 ```bash
 uv run python scripts/run_gateway.py
-# Or disable built-in in-process echo/interview/faq agents:
+# Or disable the built-in in-process echo agent:
 uv run python scripts/run_gateway.py --no-default-agents
 ```
 
@@ -214,12 +214,12 @@ uv run python my_agent.py
 
 ### Wrapping an Existing HTTP/SSE Agent Backend
 
-If your agent already runs as a separate HTTP/SSE service (e.g., FastAPI, LangServe, CrewAI, etc.), see the production reference adapter in `src/voice_gateway/agents/interview_panel_adapter.py`. It demonstrates:
+If your agent already runs as a separate HTTP/SSE service (e.g., FastAPI, LangServe, CrewAI, etc.), wrap its streaming endpoint in an `AgentHandler` subclass with these patterns:
 
-- Buffering streamed LLM tokens into complete sentences before `yield`
-- Deduplicating turns using `event.turn_id` as an idempotency key
-- Tracking `heard_text` across interruptions
-- Saving/restoring upstream session IDs via `ctx.set_checkpoint(...)`
+- Buffer streamed LLM tokens into complete sentences before `yield`
+- Deduplicate turns using `event.turn_id` as an idempotency key
+- Track `heard_text` across interruptions in `on_user_interrupted`
+- Save/restore upstream session IDs via `ctx.set_checkpoint(...)`
 
 ---
 
@@ -236,10 +236,10 @@ from voice_gateway.sdk import run_local_cli
 asyncio.run(run_local_cli(MyVoiceAgent()))
 ```
 
-Built-in agents also support `--local`:
+The built-in `echo` agent also supports `--local`:
 
 ```bash
-uv run python scripts/run_agent.py faq --local
+uv run python scripts/run_agent.py echo --local
 ```
 
 ### Automated Unit Tests with `LocalTextHarness`

@@ -103,9 +103,7 @@ async def test_ws_handshake_auth_version_and_duplicate_rejection() -> None:
             assert reply.code == "unsupported_version"
 
         # 4. Connect valid SDK client for FAQ
-        sdk1 = AgentClient(
-            gateway_url=ws_url, api_key="key-faq", handler=_StubRemoteAgent("faq")
-        )
+        sdk1 = AgentClient(gateway_url=ws_url, api_key="key-faq", handler=_StubRemoteAgent("faq"))
         t1 = asyncio.create_task(sdk1.run_forever())
         assert await sdk1.wait_connected(timeout_s=3.0)
 

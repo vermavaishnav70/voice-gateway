@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -71,7 +72,8 @@ class SupabaseAuthClient:
             else {}
         )
         if resp.status_code in (200, 201):
-            user_obj = data.get("user") if isinstance(data.get("user"), dict) else data
+            raw_user = data.get("user")
+            user_obj: dict[str, Any] = raw_user if isinstance(raw_user, dict) else data
             user_id = str(user_obj.get("id") or "").strip()
             user_email = str(user_obj.get("email") or email).strip().lower()
             if not user_id:
@@ -110,7 +112,8 @@ class SupabaseAuthClient:
             else {}
         )
         if resp.status_code == 200:
-            user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+            raw_user = data.get("user")
+            user_obj = raw_user if isinstance(raw_user, dict) else {}
             user_id = str(user_obj.get("id") or "").strip()
             user_email = str(user_obj.get("email") or email).strip().lower()
             if not user_id:

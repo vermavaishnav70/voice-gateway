@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import secrets
 import time
 from collections.abc import Callable
@@ -14,7 +13,7 @@ from typing import Any
 from loguru import logger
 
 from voice_gateway.bridge.base import AgentBridge, AgentSession, AgentUnavailable
-from voice_gateway.config import GatewayConfig
+from voice_gateway.config import GatewayConfig, VoiceMode
 from voice_gateway.session.access import (
     SessionAccessError,
     SessionAccessManager,
@@ -34,7 +33,7 @@ class CreatedSession:
     session_token: str
     expires_at: int
     resumed: bool
-    voice_mode: str = "cascade"
+    voice_mode: VoiceMode = "cascade"
 
 
 class SessionManager:
@@ -80,64 +79,6 @@ class SessionManager:
                 f"Client session limit reached ({limits.max_sessions_per_client} max)"
             )
 
-    def _bridge_has_agent(
-        self,
-        agent_id: str,
-        *,
-        owner_id: str | None = None,
-        allow_inprocess: bool = True,
-        include_global_ws: bool = True,
-    ) -> bool:
-        params = inspect.signature(self._bridge.has_agent).parameters
-        kwargs: dict[str, Any] = {}
-        if "owner_id" in params:
-            kwargs["owner_id"] = owner_id
-        if "allow_inprocess" in params:
-            kwargs["allow_inprocess"] = allow_inprocess
-        if "include_global_ws" in params:
-            kwargs["include_global_ws"] = include_global_ws
-        elif "include_global" in params:
-            kwargs["include_global"] = include_global_ws
-        if "allow_inprocess" not in params and "owner_id" not in params and not allow_inprocess:
-            return False
-        return bool(self._bridge.has_agent(agent_id, **kwargs))
-
-    async def _bridge_open_session(
-        self,
-        *,
-        agent_id: str,
-        session_id: str,
-        resumed: bool,
-        agent_config: dict[str, Any],
-        checkpoint: dict[str, Any] | None,
-        owner_id: str | None = None,
-        allow_inprocess: bool = True,
-        include_global_ws: bool = True,
-    ) -> AgentSession:
-        params = inspect.signature(self._bridge.open_session).parameters
-        kwargs: dict[str, Any] = {}
-        if "owner_id" in params:
-            kwargs["owner_id"] = owner_id
-        if "allow_inprocess" in params:
-            kwargs["allow_inprocess"] = allow_inprocess
-        if "include_global_ws" in params:
-            kwargs["include_global_ws"] = include_global_ws
-        elif "include_global" in params:
-            kwargs["include_global"] = include_global_ws
-        if "allow_inprocess" not in params and "owner_id" not in params and not allow_inprocess:
-            raise AgentUnavailable(
-                agent_id,
-                "Built-in demo agents are only available in the Console",
-            )
-        return await self._bridge.open_session(
-            agent_id=agent_id,
-            session_id=session_id,
-            resumed=resumed,
-            agent_config=agent_config,
-            checkpoint=checkpoint,
-            **kwargs,
-        )
-
     async def create_session(
         self,
         *,
@@ -150,13 +91,17 @@ class SessionManager:
         allow_inprocess: bool = True,
         include_global_ws: bool = True,
     ) -> CreatedSession:
-        mode = voice_mode or self._config.voice.default_mode
-        if mode not in ("cascade", "s2s"):
-            raise ValueError(f"Unknown voice_mode '{mode}' (expected 'cascade' or 's2s')")
+        raw_mode = voice_mode or self._config.voice.default_mode
+        if raw_mode == "cascade":
+            mode: VoiceMode = "cascade"
+        elif raw_mode == "s2s":
+            mode = "s2s"
+        else:
+            raise ValueError(f"Unknown voice_mode '{raw_mode}' (expected 'cascade' or 's2s')")
         if mode == "s2s" and not self._config.voice.allow_s2s:
             raise SessionAccessError("Speech-to-speech mode is disabled on this gateway")
         bridge_owner = owner_id if (owner_id and owner_id.startswith("user:")) else None
-        if not self._bridge_has_agent(
+        if not self._bridge.has_agent(
             agent_id,
             owner_id=bridge_owner,
             allow_inprocess=allow_inprocess,
@@ -213,7 +158,7 @@ class SessionManager:
                         owner_id=owner_id,
                         allow_inprocess_fallback=allow_inprocess,
                         agent_config=agent_config or {},
-                        voice_mode=mode,  # type: ignore[arg-type]
+                        voice_mode=mode,
                     )
                     await self._store.create(rec)
                 else:
@@ -222,7 +167,7 @@ class SessionManager:
                     existing.end_reason = None
                     existing.allow_inprocess_fallback = allow_inprocess
                     if voice_mode:
-                        existing.voice_mode = mode  # type: ignore[assignment]
+                        existing.voice_mode = mode
                     mode = existing.voice_mode
                     await self._store.create(existing)
             except Exception:
@@ -303,7 +248,7 @@ class SessionManager:
             raise KeyError(f"Unknown session_id '{session_id}'")
         resumed = rec.agent_checkpoint is not None or len(rec.transcript) > 0
         bridge_owner = rec.owner_id if (rec.owner_id and rec.owner_id.startswith("user:")) else None
-        agent_session = await self._bridge_open_session(
+        agent_session = await self._bridge.open_session(
             agent_id=rec.agent_id,
             session_id=session_id,
             resumed=resumed,

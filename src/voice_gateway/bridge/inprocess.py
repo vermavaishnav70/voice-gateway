@@ -153,7 +153,8 @@ class InProcessAgentSession:
     async def _run_turn(self, ctx: TurnContext, event: TranscriptFinal) -> None:
         turn_id = event.turn_id
         try:
-            async with contextlib.aclosing(self._handler.on_turn(ctx, event)) as agen:
+            agen = self._handler.on_turn(ctx, event)
+            try:
                 async for chunk in agen:
                     if ctx.cancelled.is_set() or turn_id in self._cancelled_turns:
                         return
@@ -180,6 +181,10 @@ class InProcessAgentSession:
                             final=False,
                         )
                     )
+            finally:
+                aclose = getattr(agen, "aclose", None)
+                if aclose is not None:
+                    await aclose()
 
             if ctx.cancelled.is_set() or turn_id in self._cancelled_turns:
                 return
@@ -320,10 +325,27 @@ class InProcessBridge:
     def registry(self) -> AgentRegistry:
         return self._registry
 
-    def has_agent(self, agent_id: str) -> bool:
-        return self._registry.has(agent_id)
+    def has_agent(
+        self,
+        agent_id: str,
+        *,
+        owner_id: str | None = None,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
+    ) -> bool:
+        del owner_id, include_global_ws
+        return allow_inprocess and self._registry.has(agent_id)
 
-    def list_agents(self) -> list[dict[str, Any]]:
+    def list_agents(
+        self,
+        *,
+        owner_id: str | None = None,
+        include_inprocess: bool = True,
+        include_global_ws: bool = True,
+    ) -> list[dict[str, Any]]:
+        del owner_id, include_global_ws
+        if not include_inprocess:
+            return []
         return [
             {"agent_id": aid, "transport": "inprocess", "connected": True}
             for aid in self._registry.list_ids()
@@ -337,7 +359,16 @@ class InProcessBridge:
         resumed: bool = False,
         agent_config: dict[str, Any] | None = None,
         checkpoint: dict[str, Any] | None = None,
+        owner_id: str | None = None,
+        allow_inprocess: bool = True,
+        include_global_ws: bool = True,
     ) -> InProcessAgentSession:
+        del owner_id, include_global_ws
+        if not allow_inprocess:
+            raise AgentUnavailable(
+                agent_id,
+                "Built-in demo agents are only available in the Console",
+            )
         handler = self._registry.get(agent_id)
         if handler is None:
             raise AgentUnavailable(agent_id, "No in-process agent registered with this agent_id")
