@@ -818,9 +818,25 @@ async def test_auth_gates_health_ready_metrics_loopback_timings_and_head(
         for t in list(gw.loopback_tasks.values()):
             t.cancel()
 
-        # HEAD on / and /loopback
+        # HEAD and GET on /, /console, /loopback, and static homepage assets
         assert (await client.head("/")).status_code == 200
+        assert (await client.head("/console")).status_code == 200
         assert (await client.head("/loopback")).status_code == 200
+
+        home_resp = await client.get("/")
+        assert home_resp.status_code == 200
+        assert "/static/home.css" in home_resp.text
+        assert "/static/home.js" in home_resp.text
+        assert 'href="/console"' in home_resp.text
+        assert "style=" not in home_resp.text
+
+        console_resp = await client.get("/console")
+        assert console_resp.status_code == 200
+        assert "/static/app.js" in console_resp.text
+        assert 'id="root"' in console_resp.text
+
+        assert (await client.get("/static/home.css")).status_code == 200
+        assert (await client.get("/static/home.js")).status_code == 200
 
 
 @pytest.mark.asyncio
