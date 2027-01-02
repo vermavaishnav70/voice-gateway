@@ -136,6 +136,35 @@
     );
   }
 
+  function BrandMark() {
+    return h(
+      "svg",
+      {
+        className: "brand-mark",
+        viewBox: "0 0 24 24",
+        fill: "none",
+        "aria-hidden": "true",
+      },
+      h("rect", {
+        x: "1",
+        y: "1",
+        width: "22",
+        height: "22",
+        rx: "5",
+        fill: "#111114",
+        stroke: "#3F3F46",
+        strokeWidth: "1.5",
+      }),
+      h("path", {
+        d: "M6.5 14V10M9.5 16.5V7.5M12.5 18V6M15.5 15.5V8.5M18.5 13.5V10.5",
+        stroke: "#FAFAFA",
+        strokeWidth: "1.75",
+        strokeLinecap: "round",
+      }),
+      h("circle", { cx: "18.5", cy: "6.5", r: "2", fill: "#10B981" })
+    );
+  }
+
   class ErrorBoundary extends React.Component {
     constructor(props) {
       super(props);
@@ -1498,15 +1527,21 @@
     if (authLoading) {
       return h(
         "div",
-        { className: "app" },
+        { className: "app app-grid-bg" },
         h(
           "header",
           { className: "rail" },
           h(
             "div",
-            { className: "brand" },
-            h("h1", { className: "brand-name" }, "Voice Gateway"),
-            h("span", { className: "brand-sub" }, "WebRTC console")
+            { className: "rail-left" },
+            h(
+              "a",
+              { className: "brand", href: "/", "aria-label": "Voice Gateway Home" },
+              h(BrandMark),
+              h("h1", { className: "brand-name" }, "Voice Gateway"),
+              h("span", { className: "brand-sep", "aria-hidden": "true" }, "/"),
+              h("span", { className: "brand-sub" }, "Console")
+            )
           )
         ),
         h("main", { className: "auth-wrap" }, h("p", { className: "empty" }, "Checking session..."))
@@ -1516,15 +1551,26 @@
     if (!user) {
       return h(
         "div",
-        { className: "app" },
+        { className: "app app-grid-bg" },
         h(
           "header",
           { className: "rail" },
           h(
             "div",
-            { className: "brand" },
-            h("h1", { className: "brand-name" }, "Voice Gateway"),
-            h("span", { className: "brand-sub" }, "WebRTC console")
+            { className: "rail-left" },
+            h(
+              "a",
+              { className: "brand", href: "/", "aria-label": "Voice Gateway Home" },
+              h(BrandMark),
+              h("h1", { className: "brand-name" }, "Voice Gateway"),
+              h("span", { className: "brand-sep", "aria-hidden": "true" }, "/"),
+              h("span", { className: "brand-sub" }, "Console")
+            )
+          ),
+          h(
+            "div",
+            { className: "rail-right" },
+            h("a", { className: "rail-link", href: "/" }, "← Home")
           )
         ),
         h(
@@ -1536,6 +1582,7 @@
             h(
               "div",
               { className: "auth-head" },
+              h("span", { className: "auth-kicker" }, "WEBRTC WORKBENCH"),
               h("h2", null, authMode === "signup" ? "Create console account" : "Sign in to console"),
               h(
                 "p",
@@ -1631,104 +1678,73 @@
       );
     }
 
+    const badgeToneClass = isLive
+      ? " is-live"
+      : busy
+      ? " is-busy"
+      : status === "error"
+      ? " is-error"
+      : "";
+    const dotToneClass = isLive
+      ? "live"
+      : busy
+      ? "busy"
+      : status === "error"
+      ? "error"
+      : "";
+
     return h(
       "div",
       { className: "app" },
 
-      // sticky top rail: brand, nav tabs, live selects, user & status
+      // sticky top rail: brand, segmented tabs, status & account
       h(
         "header",
         { className: "rail" },
         h(
           "div",
-          { className: "brand" },
-          h("h1", { className: "brand-name" }, "Voice Gateway"),
-          h("span", { className: "brand-sub" }, "WebRTC console")
-        ),
-        h(
-          "nav",
-          { className: "nav-tabs", "aria-label": "Console views" },
+          { className: "rail-left" },
           h(
-            "button",
-            {
-              type: "button",
-              className: "nav-tab" + (activeTab === "console" ? " active" : ""),
-              "aria-current": activeTab === "console" ? "page" : undefined,
-              onClick: () => setActiveTab("console"),
-            },
-            "Console"
+            "a",
+            { className: "brand", href: "/", "aria-label": "Voice Gateway Home" },
+            h(BrandMark),
+            h("h1", { className: "brand-name" }, "Voice Gateway"),
+            h("span", { className: "brand-sep", "aria-hidden": "true" }, "/"),
+            h("span", { className: "brand-sub" }, "Console")
           ),
           h(
-            "button",
-            {
-              type: "button",
-              className: "nav-tab" + (activeTab === "keys" ? " active" : ""),
-              "aria-current": activeTab === "keys" ? "page" : undefined,
-              onClick: () => setActiveTab("keys"),
-            },
-            "API Keys"
-          )
-        ),
-        activeTab === "console" &&
-          h(
-            "div",
-            { className: "rail-fields" },
+            "nav",
+            { className: "nav-tabs", "aria-label": "Console views" },
             h(
-              "div",
-              { className: "field" },
-              h("label", { className: "field-label", htmlFor: "agent-select" }, "Agent"),
-              h(
-                "select",
-                {
-                  id: "agent-select",
-                  value: selectedAgent,
-                  disabled: isLive || busy,
-                  onChange: (e) => setSelectedAgent(e.target.value),
-                },
-                agents.length > 0
-                  ? agents.map((a) =>
-                      h(
-                        "option",
-                        { key: a.agent_id, value: a.agent_id },
-                        a.agent_id +
-                          (a.private
-                            ? " (your agent)"
-                            : a.demo
-                            ? " (demo)"
-                            : " (" + a.transport + ")")
-                      )
-                    )
-                  : h("option", { value: selectedAgent || "echo" }, selectedAgent || "echo")
-              )
+              "button",
+              {
+                type: "button",
+                className: "nav-tab" + (activeTab === "console" ? " active" : ""),
+                "aria-current": activeTab === "console" ? "page" : undefined,
+                onClick: () => setActiveTab("console"),
+              },
+              "Voice Session"
             ),
             h(
-              "div",
-              { className: "field" },
-              h("label", { className: "field-label", htmlFor: "mode-select" }, "Voice mode"),
-              h(
-                "select",
-                {
-                  id: "mode-select",
-                  value: voiceMode,
-                  disabled: isLive || busy,
-                  onChange: (e) => setVoiceMode(e.target.value),
-                },
-                h("option", { value: "cascade" }, "Cascade (STT + TTS)"),
-                s2sAvailable && h("option", { value: "s2s" }, "Speech-to-speech (Gemini Live)")
-              )
+              "button",
+              {
+                type: "button",
+                className: "nav-tab" + (activeTab === "keys" ? " active" : ""),
+                "aria-current": activeTab === "keys" ? "page" : undefined,
+                onClick: () => setActiveTab("keys"),
+              },
+              "API Keys"
             )
-          ),
+          )
+        ),
         h(
           "div",
           { className: "rail-right" },
-          h("a", { className: "rail-link", href: "/" }, "Home"),
-          h("a", { className: "rail-link", href: "/loopback" }, "Loopback test"),
+          h("a", { className: "rail-link", href: "/loopback" }, "Loopback"),
           h(
             "span",
-            { className: "badge", "aria-live": "polite" },
-            h("span", {
-              className: "dot " + (isLive ? "live" : status === "error" ? "error" : ""),
-            }),
+            { className: "badge" + badgeToneClass, "aria-live": "polite" },
+            h("span", { className: "dot " + dotToneClass }),
             statusLabel
           ),
           h("span", { className: "user-pill", title: user.email }, user.email),
@@ -2069,99 +2085,243 @@
             "main",
             { className: "stage" },
 
-            // one primary control with the real state, isolated mic level inside it
+            // Left column: session controls, agent/mode config, mic meter, telemetry
             h(
-              "section",
-              { className: "console", "aria-label": "Session control" },
-              h("div", { className: "console-label" }, "Session"),
+              "aside",
+              { className: "workbench-sidebar", "aria-label": "Session workbench" },
               h(
-                "button",
-                {
-                  type: "button",
-                  className: "primary " + primaryStateClass,
-                  "aria-busy": busy,
-                  onClick: isLive || busy ? () => disconnect() : connect,
-                },
-                h("span", { className: "primary-state" }, statusLabel),
-                h(
-                  "span",
-                  { className: "primary-action" },
-                  isLive ? "End session" : busy ? "Cancel connecting" : "Start voice session"
-                )
-              ),
-              h(MicMeter, { isLive, muted, setterRef: setMicLevelRef }),
-              isLive &&
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "ghost",
-                    "aria-pressed": muted,
-                    onClick: toggleMute,
-                  },
-                  muted ? "Unmute mic" : "Mute mic"
-                ),
-              displayError &&
-                h("div", { className: "error-banner", role: "alert" }, "Error: " + displayError),
-              health &&
+                "section",
+                { className: "wb-card", "aria-label": "Session control" },
                 h(
                   "div",
-                  { className: "console-meta" },
-                  voiceMode === "s2s"
-                    ? h(
-                        "div",
-                        { className: "kv" },
-                        h("span", null, "S2S"),
-                        h("span", null, health?.voice_modes?.s2s_model || "models/gemini-3.8-live")
-                      )
-                    : [
-                        h(
-                          "div",
-                          { key: "stt", className: "kv" },
-                          h("span", null, "STT"),
-                          h("span", null, sttSummary)
-                        ),
-                        h(
-                          "div",
-                          { key: "tts", className: "kv" },
-                          h("span", null, "TTS"),
-                          h("span", null, ttsSummary)
-                        ),
-                      ],
+                  { className: "wb-card-head" },
+                  h("h2", { className: "wb-card-title" }, "Session Control"),
+                  h(
+                    "span",
+                    { className: "badge" + badgeToneClass },
+                    h("span", { className: "dot " + dotToneClass }),
+                    statusLabel
+                  )
+                ),
+                h(
+                  "div",
+                  { className: "wb-card-body" },
                   h(
                     "div",
-                    { className: "kv" },
-                    h("span", null, "Barge-in"),
-                    h("span", null, health?.interruption_strategy || "—")
-                  ),
-                  sessionInfo &&
+                    { className: "wb-fields" },
                     h(
                       "div",
-                      { className: "kv" },
-                      h("span", null, "Session"),
-                      h("span", null, sessionInfo.session_id)
+                      { className: "field" },
+                      h("label", { className: "field-label", htmlFor: "agent-select" }, "Agent"),
+                      h(
+                        "select",
+                        {
+                          id: "agent-select",
+                          className: "wb-select",
+                          value: selectedAgent,
+                          disabled: isLive || busy,
+                          onChange: (e) => setSelectedAgent(e.target.value),
+                        },
+                        agents.length > 0
+                          ? agents.map((a) =>
+                              h(
+                                "option",
+                                { key: a.agent_id, value: a.agent_id },
+                                a.agent_id +
+                                  (a.private
+                                    ? " (your agent)"
+                                    : a.demo
+                                    ? " (demo)"
+                                    : " (" + a.transport + ")")
+                              )
+                            )
+                          : h("option", { value: selectedAgent || "echo" }, selectedAgent || "echo")
+                      )
+                    ),
+                    h(
+                      "div",
+                      { className: "field" },
+                      h("label", { className: "field-label", htmlFor: "mode-select" }, "Voice mode"),
+                      h(
+                        "select",
+                        {
+                          id: "mode-select",
+                          className: "wb-select",
+                          value: voiceMode,
+                          disabled: isLive || busy,
+                          onChange: (e) => setVoiceMode(e.target.value),
+                        },
+                        h("option", { value: "cascade" }, "Cascade (STT + TTS)"),
+                        s2sAvailable &&
+                          h("option", { value: "s2s" }, "Speech-to-speech (Gemini Live)")
+                      )
                     )
-                ),
+                  ),
+                  h(
+                    "div",
+                    { className: "session-actions" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "primary " + primaryStateClass,
+                        "aria-busy": busy,
+                        onClick: isLive || busy ? () => disconnect() : connect,
+                      },
+                      h(
+                        "span",
+                        { className: "primary-action" },
+                        isLive
+                          ? "End voice session"
+                          : busy
+                          ? "Cancel connecting"
+                          : "Start voice session"
+                      ),
+                      h("span", { className: "primary-state" }, statusLabel)
+                    ),
+                    isLive &&
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "ghost",
+                          "aria-pressed": muted,
+                          onClick: toggleMute,
+                        },
+                        muted ? "Unmute microphone" : "Mute microphone"
+                      )
+                  ),
+                  h(MicMeter, { isLive, muted, setterRef: setMicLevelRef }),
+                  displayError &&
+                    h(
+                      "div",
+                      { className: "error-banner", role: "alert" },
+                      "Error: " + displayError
+                    )
+                )
+              ),
+
               h(
-                "p",
-                { className: "notice" },
-                h("strong", null, "Notice: you are talking to an AI. "),
-                "Microphone audio streams live over WebRTC and is never saved to disk."
+                "section",
+                { className: "wb-card", "aria-label": "Runtime telemetry" },
+                h(
+                  "div",
+                  { className: "wb-card-head" },
+                  h("h2", { className: "wb-card-title" }, "Runtime Telemetry")
+                ),
+                h(
+                  "div",
+                  { className: "wb-card-body" },
+                  h(
+                    "div",
+                    { className: "metrics-grid" },
+                    h(
+                      "div",
+                      { className: "metric-box" },
+                      h("span", { className: "metric-key" }, "Client E2E"),
+                      h(
+                        "span",
+                        { className: "metric-val" + (lastE2EMs !== null ? " accent" : "") },
+                        lastE2EMs !== null ? lastE2EMs + " ms" : "—"
+                      )
+                    ),
+                    h(
+                      "div",
+                      { className: "metric-box" },
+                      h("span", { className: "metric-key" }, "Interrupt"),
+                      h(
+                        "span",
+                        { className: "metric-val" + (lastInterruptMs !== null ? " accent" : "") },
+                        lastInterruptMs !== null ? lastInterruptMs + " ms" : "—"
+                      )
+                    ),
+                    h(
+                      "div",
+                      { className: "metric-box" },
+                      h("span", { className: "metric-key" }, "Sessions"),
+                      h("span", { className: "metric-val" }, activeSessions || "—")
+                    ),
+                    h(
+                      "div",
+                      { className: "metric-box" },
+                      h("span", { className: "metric-key" }, "Session ID"),
+                      h(
+                        "span",
+                        { className: "metric-val" },
+                        sessionInfo && sessionInfo.session_id
+                          ? sessionInfo.session_id.slice(0, 8)
+                          : "—"
+                      )
+                    )
+                  ),
+                  health &&
+                    h(
+                      "div",
+                      { className: "console-meta" },
+                      voiceMode === "s2s"
+                        ? h(
+                            "div",
+                            { className: "kv" },
+                            h("span", null, "S2S"),
+                            h(
+                              "span",
+                              null,
+                              health?.voice_modes?.s2s_model || "models/gemini-3.8-live"
+                            )
+                          )
+                        : [
+                            h(
+                              "div",
+                              { key: "stt", className: "kv" },
+                              h("span", null, "STT"),
+                              h("span", null, sttSummary)
+                            ),
+                            h(
+                              "div",
+                              { key: "tts", className: "kv" },
+                              h("span", null, "TTS"),
+                              h("span", null, ttsSummary)
+                            ),
+                          ],
+                      h(
+                        "div",
+                        { className: "kv" },
+                        h("span", null, "Barge-in"),
+                        h("span", null, health?.interruption_strategy || "—")
+                      )
+                    ),
+                  h(
+                    "p",
+                    { className: "notice" },
+                    h("strong", null, "Notice: you are talking to an AI. "),
+                    "Microphone audio streams live over WebRTC and is never saved to disk."
+                  )
+                )
               )
             ),
 
-            // transcript is the main surface
+            // Right column: full-height live transcript surface
             h(
               "section",
               { className: "surface" },
               h(
                 "div",
                 { className: "surface-head" },
-                h("h2", { className: "surface-title" }, "Live transcript"),
                 h(
-                  "span",
-                  { className: "surface-count" },
-                  messages.length + (messages.length === 1 ? " line" : " lines")
+                  "div",
+                  { className: "surface-head-left" },
+                  h("span", { className: "dot " + dotToneClass, "aria-hidden": "true" }),
+                  h("h2", { className: "surface-title" }, "Live Transcript")
+                ),
+                h(
+                  "div",
+                  { className: "surface-meta-right" },
+                  h("span", { className: "surface-count" }, selectedAgent || "echo"),
+                  h(
+                    "span",
+                    { className: "surface-count" },
+                    messages.length + (messages.length === 1 ? " line" : " lines")
+                  )
                 )
               ),
               h(
@@ -2176,7 +2336,7 @@
                   ? h(
                       "p",
                       { className: "empty" },
-                      "The transcript appears here. Start a session, then speak into your microphone."
+                      "Ready to listen. Choose an agent and voice mode on the left, then start a voice session to stream live transcripts."
                     )
                   : null,
                 h(
@@ -2205,48 +2365,6 @@
               )
             )
           ),
-
-      // mono readout strip
-      h(
-        "footer",
-        { className: "readout" },
-        h(
-          "div",
-          { className: "readout-item" },
-          h("span", { className: "readout-key" }, "Client E2E"),
-          h(
-            "span",
-            { className: "readout-val" + (lastE2EMs !== null ? " accent" : "") },
-            lastE2EMs !== null ? lastE2EMs + " ms" : "—"
-          )
-        ),
-        h(
-          "div",
-          { className: "readout-item" },
-          h("span", { className: "readout-key" }, "Speech end to silence"),
-          h(
-            "span",
-            { className: "readout-val" + (lastInterruptMs !== null ? " accent" : "") },
-            lastInterruptMs !== null ? lastInterruptMs + " ms" : "—"
-          )
-        ),
-        h(
-          "div",
-          { className: "readout-item" },
-          h("span", { className: "readout-key" }, "Sessions"),
-          h("span", { className: "readout-val" }, activeSessions || "—")
-        ),
-        h(
-          "div",
-          { className: "readout-item" },
-          h("span", { className: "readout-key" }, "Session id"),
-          h(
-            "span",
-            { className: "readout-val" },
-            sessionInfo && sessionInfo.session_id ? sessionInfo.session_id.slice(0, 8) : "—"
-          )
-        )
-      ),
 
       h("audio", { ref: audioElRef, autoPlay: true, playsInline: true })
     );

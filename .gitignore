@@ -15,7 +15,8 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-video/models/
+video/
+.agents/
 
 # Runtime logs and audio (never commit recordings or eval audio)
 logs/
@@ -35,3 +36,8 @@ Voice Layer Build Plan*
 .DS_Store
 .vscode/
 .idea/
+
+ARCHITECTURE_AND_DISCUSSION_SUMMARY.md
+.gitignore
+resume.md
+skills-lock.json
