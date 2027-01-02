@@ -39,3 +39,14 @@ jobs:
 
       - name: Pytest
         run: uv run pytest -q
+
+  deploy:
+    name: Deploy to secondary Mac
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macOS, ARM64, mac-secondary]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy voice-gateway
+        run: bash scripts/deploy_mac.sh
