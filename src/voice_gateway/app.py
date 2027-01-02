@@ -1324,7 +1324,7 @@ def create_app(
             or request.headers.get("host", "")
             or request.url.netloc
         )
-        redirect_to = f"{proto}://{host}/"
+        redirect_to = f"{proto}://{host}/console"
         sb_base = secrets.supabase_url.rstrip("/")
         authorize_url = (
             f"{sb_base}/auth/v1/authorize?provider=github&redirect_to={quote(redirect_to, safe='')}"
@@ -2035,6 +2035,10 @@ def create_app(
         @app.api_route("/", methods=["GET", "HEAD"])
         async def index_page() -> FileResponse:
             return FileResponse(resolved_web_dir / "index.html")
+
+        @app.api_route("/console", methods=["GET", "HEAD"])
+        async def console_page() -> FileResponse:
+            return FileResponse(resolved_web_dir / "console.html")
 
         @app.api_route("/loopback", methods=["GET", "HEAD"])
         async def loopback_page() -> FileResponse:

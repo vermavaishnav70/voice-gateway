@@ -1,21 +1,586 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Voice Gateway — WebRTC Client</title>
-    <link rel="stylesheet" href="/static/styles.css?v=3" />
-    <!-- Vendored React 18.3.1 UMD production builds (zero CDN dependency, strict CSP) -->
-    <script src="/static/vendor/react.production.min.js" defer></script>
-    <script src="/static/vendor/react-dom.production.min.js" defer></script>
-    <script src="/static/app.js?v=3" defer></script>
-  </head>
-  <body>
-    <noscript>
-      <div class="noscript-banner" role="alert">
-        JavaScript is required to run the Voice Gateway WebRTC console. Please enable JavaScript and reload.
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice Gateway — Low-Latency WebRTC Voice Runtime for Text Agents</title>
+  <link rel="stylesheet" href="/static/home.css?v=1" />
+  <script src="/static/home.js?v=1" defer></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to content</a>
+
+  <!-- 1. Minimal Navbar -->
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a href="#top" class="brand" aria-label="Voice Gateway Home">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="22" height="22" rx="5" fill="#111114" stroke="#3F3F46" stroke-width="1.5"/>
+          <path d="M6.5 14V10M9.5 16.5V7.5M12.5 18V6M15.5 15.5V8.5M18.5 13.5V10.5" stroke="#FAFAFA" stroke-width="1.75" stroke-linecap="round"/>
+          <circle cx="18.5" cy="6.5" r="2" fill="#10B981"/>
+        </svg>
+        <span>Voice Gateway</span>
+      </a>
+
+      <nav aria-label="Primary navigation">
+        <ul class="nav-links">
+          <li><a href="#architecture" class="nav-link">Architecture</a></li>
+          <li><a href="#protocol" class="nav-link">Protocol</a></li>
+          <li><button type="button" class="nav-link footer-text-btn" data-open-docs>Docs</button></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <a href="/console" class="btn btn-ghost">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>Open Console</span>
+        </a>
+        <button type="button" class="btn btn-secondary" data-open-docs>Get Started</button>
       </div>
-    </noscript>
-    <div id="root"></div>
-  </body>
+
+      <button
+        type="button"
+        class="menu-toggle"
+        id="mobile-menu-btn"
+        aria-label="Open navigation menu"
+        aria-expanded="false"
+        aria-controls="mobile-drawer"
+      >
+        <svg class="od-icon icon-20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="4" y1="7" x2="20" y2="7"/>
+          <line x1="4" y1="12" x2="20" y2="12"/>
+          <line x1="4" y1="17" x2="20" y2="17"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="mobile-drawer" class="mobile-drawer" hidden>
+    <nav aria-label="Mobile navigation">
+      <ul class="mobile-nav-list">
+        <li><a href="#architecture" class="mobile-nav-link" data-close-drawer>Architecture</a></li>
+        <li><a href="#protocol" class="mobile-nav-link" data-close-drawer>Protocol</a></li>
+        <li><button type="button" class="mobile-nav-link footer-text-btn mobile-nav-btn" data-open-docs data-close-drawer>Docs</button></li>
+      </ul>
+      <div class="mobile-drawer-actions">
+        <a href="/console" class="btn btn-secondary btn-lg" data-close-drawer>
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>Open Console</span>
+        </a>
+        <button type="button" class="btn btn-primary btn-lg" data-open-docs data-close-drawer>Get Started</button>
+      </div>
+    </nav>
+  </div>
+
+  <main id="main-content">
+    <!-- 2. Hero + Architecture Visual -->
+    <section id="top" class="hero-surface hero-section">
+      <div class="container hero-inner">
+        <div class="hero-header">
+          <div class="eyebrow">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>WebRTC Voice Runtime</span>
+            <span aria-hidden="true">/</span>
+            <span class="eyebrow-signal">/ws/agent</span>
+          </div>
+
+          <h1 class="hero-title">Give any text agent a low-latency voice.</h1>
+
+          <p class="hero-subtitle">
+            WebRTC, smart turn-taking, failover, and guardrails—decoupled from your agent over one multiplexed WebSocket.
+          </p>
+
+          <div class="hero-ctas">
+            <a href="/console" class="btn btn-primary btn-lg">
+              <span>Open Console</span>
+              <svg class="od-icon icon-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="5" y1="12" x2="19" y2="12"/>
+                <polyline points="12 5 19 12 12 19"/>
+              </svg>
+            </a>
+            <button type="button" class="btn btn-secondary btn-lg" data-open-docs>Get Started</button>
+          </div>
+        </div>
+
+        <!-- Interactive Architecture Diagram -->
+        <div class="arch-panel" aria-label="Voice Gateway runtime architecture diagram">
+          <div class="arch-toolbar">
+            <div class="arch-toolbar-title">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span>RUNTIME SIGNAL TOPOLOGY</span>
+            </div>
+            <div class="arch-toolbar-actions">
+              <button type="button" class="trace-btn" id="simulate-trace-btn">
+                <svg class="od-icon icon-13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="6 4 20 12 6 20 6 4"/>
+                </svg>
+                <span>Simulate Turn</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="arch-stage">
+            <div class="arch-flow" role="group" aria-label="Architecture nodes">
+              <!-- Node 1: Browser WebRTC -->
+              <button type="button" class="arch-node" data-node="browser" aria-pressed="false">
+                <div class="od-stack gap-10">
+                  <div class="arch-node-head">
+                    <span class="arch-node-tag">01 / Client</span>
+                    <span class="arch-node-badge">Opus / RTP</span>
+                  </div>
+                  <span class="arch-node-title">Browser WebRTC</span>
+                  <span class="arch-node-desc">Captures mic audio and plays synthesized speech over an encrypted ICE/DTLS peer connection.</span>
+                </div>
+                <div class="arch-chips">
+                  <span class="mono-chip">48kHz Opus</span>
+                  <span class="mono-chip">Barge-in</span>
+                </div>
+              </button>
+
+              <!-- Connector 1 -->
+              <div class="arch-connector" id="conn-webrtc" aria-hidden="true">
+                <span class="connector-label">WebRTC</span>
+                <div class="connector-track" id="track-webrtc">
+                  <span class="connector-arrow">→</span>
+                </div>
+                <span class="connector-sub">RTP Audio</span>
+              </div>
+
+              <!-- Node 2: Voice Gateway -->
+              <button type="button" class="arch-node" data-node="gateway" aria-pressed="true">
+                <div class="od-stack gap-10">
+                  <div class="arch-node-head">
+                    <span class="arch-node-tag">02 / Runtime</span>
+                    <span class="arch-node-badge is-signal">Gateway</span>
+                  </div>
+                  <span class="arch-node-title">Voice Gateway</span>
+                  <span class="arch-node-desc">Runs VAD, SmartTurn endpointing, STT/TTS provider failover, and real-time guardrails.</span>
+                </div>
+                <div class="arch-chips">
+                  <span class="mono-chip">VAD</span>
+                  <span class="mono-chip">SmartTurn</span>
+                  <span class="mono-chip">Failover</span>
+                  <span class="mono-chip">Guardrails</span>
+                </div>
+              </button>
+
+              <!-- Connector 2 -->
+              <div class="arch-connector" id="conn-ws" aria-hidden="true">
+                <span class="connector-label">/ws/agent</span>
+                <div class="connector-track" id="track-ws">
+                  <span class="connector-arrow">↔</span>
+                </div>
+                <span class="connector-sub">v1 JSON</span>
+              </div>
+
+              <!-- Node 3: Your Text Agent -->
+              <button type="button" class="arch-node" data-node="agent" aria-pressed="false">
+                <div class="od-stack gap-10">
+                  <div class="arch-node-head">
+                    <span class="arch-node-tag">03 / Your Infra</span>
+                    <span class="arch-node-badge">Text Only</span>
+                  </div>
+                  <span class="arch-node-title">Your Text Agent</span>
+                  <span class="arch-node-desc">Receives finalized transcripts and streams plain text back. Zero audio codecs or media servers.</span>
+                </div>
+                <div class="arch-chips">
+                  <span class="mono-chip">transcript.final</span>
+                  <span class="mono-chip">speak</span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <!-- Live Node Inspector -->
+          <div class="arch-inspector" aria-live="polite">
+            <div>
+              <span class="inspector-meta-title" id="inspector-title">Voice Gateway — Audio &amp; Turn Control</span>
+              <p class="inspector-meta-desc" id="inspector-desc">
+                Terminates WebRTC media at the edge, detects end-of-turn with SmartTurn, enforces guardrails, and multiplexes versioned v1 text events to your agent over a single outbound WebSocket.
+              </p>
+            </div>
+            <pre class="inspector-frame" id="inspector-frame">{
+  "v": 1,
+  "type": "transcript.final",
+  "agent_id": "support",
+  "session_id": "sess_01j9v8k",
+  "turn_id": "turn_04",
+  "seq": 3,
+  "text": "Where is order 4821?"
+}</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Two-Card Split -->
+    <section id="architecture" class="section section-bordered">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-label">01 / SEPARATION OF CONCERNS</span>
+          <h2 class="section-title">Clean boundary between audio and reasoning.</h2>
+          <p class="section-desc">
+            Keep your agent stateless, testable, and text-native while Voice Gateway absorbs media transport, turn detection, and provider reliability.
+          </p>
+        </div>
+
+        <div class="split-grid">
+          <!-- Left Card: Gateway Owns Audio -->
+          <article class="split-card">
+            <div class="split-card-head">
+              <span class="split-card-kicker">Managed Media Plane</span>
+              <h3 class="split-card-title">Gateway Owns Audio</h3>
+              <p class="split-card-lead">All real-time media transport, turn-taking, and resilience live outside your agent process.</p>
+            </div>
+
+            <ul class="capability-list">
+              <li class="capability-item">
+                <span class="capability-key">WebRTC</span>
+                <span class="capability-val">ICE/DTLS negotiation, jitter buffering, and Opus audio ingress/egress directly with browsers.</span>
+              </li>
+              <li class="capability-item">
+                <span class="capability-key">VAD</span>
+                <span class="capability-val">Frame-level voice activity detection to filter silence, background noise, and echo.</span>
+              </li>
+              <li class="capability-item">
+                <span class="capability-key">SmartTurn</span>
+                <span class="capability-val">Semantic endpointing and instant barge-in cancellation when a user interrupts mid-response.</span>
+              </li>
+              <li class="capability-item">
+                <span class="capability-key">Failover</span>
+                <span class="capability-val">Automatic STT and TTS provider fallback without dropping active WebRTC sessions.</span>
+              </li>
+              <li class="capability-item">
+                <span class="capability-key">Guardrails</span>
+                <span class="capability-val">Layer 1 session policy enforcement, turn-rate limits, and duration watchdogs across cascade and S2S modes.</span>
+              </li>
+            </ul>
+
+            <div class="wire-preview" aria-label="Gateway audio pipeline states">
+              <div class="wire-line">
+                <span class="wire-dir-in">INGRESS</span>
+                <span>WebRTC Opus → VAD → SmartTurn → STT</span>
+              </div>
+              <div class="wire-line">
+                <span class="wire-dir-out">EGRESS</span>
+                <span>Guardrails → TTS (Failover) → WebRTC Opus</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- Right Card: Your Agent Owns Logic -->
+          <article class="split-card">
+            <div class="split-card-head">
+              <span class="split-card-kicker">Your Application Plane</span>
+              <h3 class="split-card-title">Your Agent Owns Logic</h3>
+              <p class="split-card-lead">Speak versioned v1 JSON over one outbound WebSocket—no media SDKs, no webhooks, no audio buffers.</p>
+            </div>
+
+            <ul class="capability-list">
+              <li class="capability-item">
+                <span class="capability-key">transcript.final</span>
+                <span class="capability-val">Receive clean, finalized user utterances tagged by <code class="inline-code">session_id</code> and <code class="inline-code">turn_id</code> as soon as SmartTurn commits.</span>
+              </li>
+              <li class="capability-item">
+                <span class="capability-key">speak chunks</span>
+                <span class="capability-val">Stream LLM tokens or sentences as <code class="inline-code">speak</code> frames so speech synthesis begins on the first clause.</span>
+              </li>
+              <li class="capability-item">
+                <span class="capability-key">/ws/agent</span>
+                <span class="capability-val">Single outbound multiplexed WebSocket from your backend—works cleanly behind private VPCs.</span>
+              </li>
+              <li class="capability-item">
+                <span class="capability-key">Any stack</span>
+                <span class="capability-val">Bring your existing LLM router, RAG pipeline, tool calls, and checkpointed session state untouched.</span>
+              </li>
+            </ul>
+
+            <div class="wire-preview" aria-label="Agent WebSocket wire exchange">
+              <div class="wire-line">
+                <span class="wire-dir-in">← IN</span>
+                <span>{"v":1,"type":"transcript.final","text":"Check order 4821"}</span>
+              </div>
+              <div class="wire-line">
+                <span class="wire-dir-out">→ OUT</span>
+                <span>{"v":1,"type":"speak","text":"Order 4821 arrives tomorrow.","final":true}</span>
+              </div>
+              <div class="wire-line">
+                <span class="wire-dim">PATH</span>
+                <span class="wire-dim">wss://gateway.local/ws/agent (Bearer key, multiplexed)</span>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Code Preview -->
+    <section id="protocol" class="section section-bordered">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-label">02 / PROTOCOL &amp; SDK</span>
+          <h2 class="section-title">Connect a text agent in three steps.</h2>
+          <p class="section-desc">
+            Use the lightweight Python SDK (<code class="inline-code">voice_gateway.sdk</code>) or speak v1 JSON directly over <code class="inline-code">/ws/agent</code>.
+          </p>
+        </div>
+
+        <div class="code-layout">
+          <ol class="steps-list">
+            <li class="step-card">
+              <span class="step-num">1</span>
+              <div>
+                <h3 class="step-title">Implement AgentHandler</h3>
+                <p class="step-desc">
+                  Subclass <code class="inline-code">AgentHandler</code> with your <code class="inline-code">agent_id</code> and handle <code class="inline-code">TranscriptFinal</code> turns in <code class="inline-code">on_turn</code>.
+                </p>
+              </div>
+            </li>
+            <li class="step-card">
+              <span class="step-num">2</span>
+              <div>
+                <h3 class="step-title">Yield speak chunks</h3>
+                <p class="step-desc">
+                  Yield plain text chunks from <code class="inline-code">on_turn</code> and check <code class="inline-code">ctx.cancelled</code>. Voice Gateway handles chunked TTS and barge-in.
+                </p>
+              </div>
+            </li>
+            <li class="step-card">
+              <span class="step-num">3</span>
+              <div>
+                <h3 class="step-title">Connect outbound to /ws/agent</h3>
+                <p class="step-desc">
+                  Run <code class="inline-code">AgentClient</code> with your bearer key to multiplex concurrent voice sessions over one socket.
+                </p>
+              </div>
+            </li>
+          </ol>
+
+          <div class="code-window">
+            <div class="code-header">
+              <div class="tab-list" role="tablist" aria-label="Code example format">
+                <button
+                  type="button"
+                  role="tab"
+                  id="tab-python"
+                  class="tab-btn"
+                  aria-selected="true"
+                  aria-controls="panel-python"
+                >Python SDK</button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="tab-json"
+                  class="tab-btn"
+                  aria-selected="false"
+                  aria-controls="panel-json"
+                >Raw WS JSON</button>
+              </div>
+
+              <button type="button" class="copy-btn" id="copy-code-btn" aria-label="Copy code snippet">
+                <svg class="od-icon icon-14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+                <span id="copy-code-label">Copy</span>
+              </button>
+            </div>
+
+            <div id="panel-python" role="tabpanel" aria-labelledby="tab-python">
+              <pre class="code-body"><code><span class="tok-kw">import</span> asyncio
+<span class="tok-kw">from</span> collections.abc <span class="tok-kw">import</span> <span class="tok-ty">AsyncIterator</span>
+<span class="tok-kw">from</span> typing <span class="tok-kw">import</span> <span class="tok-ty">ClassVar</span>
+
+<span class="tok-kw">from</span> voice_gateway.contract.events <span class="tok-kw">import</span> <span class="tok-ty">TranscriptFinal</span>
+<span class="tok-kw">from</span> voice_gateway.sdk <span class="tok-kw">import</span> <span class="tok-ty">AgentClient</span>, <span class="tok-ty">AgentHandler</span>, <span class="tok-ty">TurnContext</span>
+
+
+<span class="tok-kw">class</span> <span class="tok-ty">SupportAgent</span>(<span class="tok-ty">AgentHandler</span>):
+    agent_id: <span class="tok-ty">ClassVar</span>[<span class="tok-ty">str</span>] = <span class="tok-str">"support"</span>
+
+    <span class="tok-kw">async def</span> <span class="tok-fn">on_turn</span>(
+        self, ctx: <span class="tok-ty">TurnContext</span>, event: <span class="tok-ty">TranscriptFinal</span>
+    ) -&gt; <span class="tok-ty">AsyncIterator</span>[<span class="tok-ty">str</span>]:
+        <span class="tok-cm"># Stream plain text from your existing LLM or tool pipeline</span>
+        <span class="tok-kw">async for</span> chunk <span class="tok-kw">in</span> my_text_agent.stream(
+            session_id=ctx.session_id,
+            prompt=event.text,
+        ):
+            <span class="tok-kw">if</span> ctx.cancelled.is_set():
+                <span class="tok-kw">return</span>
+            <span class="tok-kw">yield</span> chunk
+
+
+<span class="tok-kw">async def</span> <span class="tok-fn">main</span>() -&gt; <span class="tok-kw">None</span>:
+    client = <span class="tok-ty">AgentClient</span>(
+        gateway_url=<span class="tok-str">"wss://gateway.example.com/ws/agent"</span>,
+        api_key=<span class="tok-str">"vgk_support_..."</span>,
+        handler=<span class="tok-ty">SupportAgent</span>(),
+    )
+    <span class="tok-kw">await</span> client.run_forever()
+
+
+asyncio.run(main())</code></pre>
+            </div>
+
+            <div id="panel-json" role="tabpanel" aria-labelledby="tab-json" hidden>
+              <pre class="code-body"><code><span class="tok-cm">// 1. Gateway → Agent over /ws/agent (SmartTurn finalized)</span>
+{
+  <span class="tok-key">"v"</span>: <span class="tok-num">1</span>,
+  <span class="tok-key">"type"</span>: <span class="tok-str">"transcript.final"</span>,
+  <span class="tok-key">"agent_id"</span>: <span class="tok-str">"support"</span>,
+  <span class="tok-key">"session_id"</span>: <span class="tok-str">"sess_01j9v8k"</span>,
+  <span class="tok-key">"turn_id"</span>: <span class="tok-str">"turn_04"</span>,
+  <span class="tok-key">"seq"</span>: <span class="tok-num">3</span>,
+  <span class="tok-key">"text"</span>: <span class="tok-str">"Where is order 4821?"</span>
+}
+
+<span class="tok-cm">// 2. Agent → Gateway (streaming speak chunks)</span>
+{
+  <span class="tok-key">"v"</span>: <span class="tok-num">1</span>,
+  <span class="tok-key">"type"</span>: <span class="tok-str">"speak"</span>,
+  <span class="tok-key">"agent_id"</span>: <span class="tok-str">"support"</span>,
+  <span class="tok-key">"session_id"</span>: <span class="tok-str">"sess_01j9v8k"</span>,
+  <span class="tok-key">"turn_id"</span>: <span class="tok-str">"turn_04"</span>,
+  <span class="tok-key">"seq"</span>: <span class="tok-num">1</span>,
+  <span class="tok-key">"text"</span>: <span class="tok-str">"Order 4821 left the hub this morning "</span>,
+  <span class="tok-key">"final"</span>: <span class="tok-kw">false</span>
+}
+
+{
+  <span class="tok-key">"v"</span>: <span class="tok-num">1</span>,
+  <span class="tok-key">"type"</span>: <span class="tok-str">"speak"</span>,
+  <span class="tok-key">"agent_id"</span>: <span class="tok-str">"support"</span>,
+  <span class="tok-key">"session_id"</span>: <span class="tok-str">"sess_01j9v8k"</span>,
+  <span class="tok-key">"turn_id"</span>: <span class="tok-str">"turn_04"</span>,
+  <span class="tok-key">"seq"</span>: <span class="tok-num">2</span>,
+  <span class="tok-key">"text"</span>: <span class="tok-str">"and is scheduled for delivery tomorrow."</span>,
+  <span class="tok-key">"final"</span>: <span class="tok-kw">true</span>
+}</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Final CTA -->
+    <section class="cta-section">
+      <div class="container">
+        <div class="cta-box">
+          <h2 class="cta-title">Keep your agent. Replace the voice plumbing.</h2>
+          <p class="cta-sub">
+            Test WebRTC turn-taking, barge-in, failover, and multiplexed <code class="inline-code">/ws/agent</code> sessions live in the console.
+          </p>
+          <div class="cta-actions">
+            <a href="/console" class="btn btn-primary btn-lg">Launch Console</a>
+            <button type="button" class="btn btn-secondary btn-lg" data-open-docs>Read Docs</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Minimal Footer -->
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="od-row gap-10">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="22" height="22" rx="5" fill="#111114" stroke="#3F3F46" stroke-width="1.5"/>
+          <path d="M6.5 14V10M9.5 16.5V7.5M12.5 18V6M15.5 15.5V8.5M18.5 13.5V10.5" stroke="#FAFAFA" stroke-width="1.75" stroke-linecap="round"/>
+          <circle cx="18.5" cy="6.5" r="2" fill="#10B981"/>
+        </svg>
+        <span class="footer-brand-name">Voice Gateway</span>
+      </div>
+
+      <div class="footer-links">
+        <a href="#architecture">Architecture</a>
+        <a href="#protocol">Protocol</a>
+        <button type="button" class="footer-text-btn" data-open-docs>Docs</button>
+        <a href="/console">Console</a>
+      </div>
+
+      <div class="footer-meta">WebRTC ↔ /ws/agent</div>
+    </div>
+  </footer>
+
+  <!-- Quickstart & Protocol Docs Dialog -->
+  <dialog id="docs-dialog" class="modal-dialog" aria-labelledby="docs-dialog-title">
+    <div class="modal-header">
+      <div class="modal-title-group">
+        <h2 id="docs-dialog-title" class="modal-title">Voice Gateway Quickstart &amp; Protocol</h2>
+        <p class="modal-subtitle">Start the gateway locally and connect your first outbound /ws/agent worker</p>
+      </div>
+      <button type="button" class="modal-close" data-close-dialog aria-label="Close documentation">
+        <svg class="od-icon icon-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"/>
+          <line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <div class="docs-stack">
+        <div>
+          <span class="field-label">1. Run the gateway locally</span>
+          <div class="install-bar">
+            <code>uv run python scripts/run_gateway.py</code>
+            <button type="button" class="copy-btn" id="copy-install-btn">Copy</button>
+          </div>
+        </div>
+
+        <div>
+          <span class="field-label">2. Core v1 /ws/agent Event Reference</span>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead>
+                <tr>
+                  <th>Event</th>
+                  <th>Direction</th>
+                  <th>Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code class="inline-code">session.started</code></td>
+                  <td>Gateway → Agent</td>
+                  <td>Starts or resumes a session with optional <code class="inline-code">agent_config</code> and <code class="inline-code">checkpoint</code>.</td>
+                </tr>
+                <tr>
+                  <td><code class="inline-code">transcript.final</code></td>
+                  <td>Gateway → Agent</td>
+                  <td>Finalized user speech after SmartTurn detects end-of-turn.</td>
+                </tr>
+                <tr>
+                  <td><code class="inline-code">speak</code></td>
+                  <td>Agent → Gateway</td>
+                  <td>Plain-text response chunk streamed directly into TTS synthesis.</td>
+                </tr>
+                <tr>
+                  <td><code class="inline-code">user.interrupted</code></td>
+                  <td>Gateway → Agent</td>
+                  <td>Fired on user barge-in with exact <code class="inline-code">heard_text</code> so your agent cancels cleanly.</td>
+                </tr>
+                <tr>
+                  <td><code class="inline-code">playback.finished</code></td>
+                  <td>Gateway → Agent</td>
+                  <td>Confirms TTS audio for <code class="inline-code">turn_id</code> has finished playing to the browser.</td>
+                </tr>
+                <tr>
+                  <td><code class="inline-code">stop_speaking</code></td>
+                  <td>Agent → Gateway</td>
+                  <td>Withdraws an in-flight reply for <code class="inline-code">turn_id</code> before playback completes.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="od-row docs-actions">
+          <button type="button" class="btn btn-secondary" data-close-dialog>Close</button>
+          <a href="/console" class="btn btn-primary">Open WebRTC Console</a>
+        </div>
+      </div>
+    </div>
+  </dialog>
+</body>
 </html>
