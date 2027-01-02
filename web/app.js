@@ -1721,6 +1721,7 @@
         h(
           "div",
           { className: "rail-right" },
+          h("a", { className: "rail-link", href: "/" }, "Home"),
           h("a", { className: "rail-link", href: "/loopback" }, "Loopback test"),
           h(
             "span",
